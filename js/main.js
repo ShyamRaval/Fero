@@ -14,25 +14,20 @@ import { openPreviewModal } from './ui/preview.js';
 import { openConnectModal } from './ui/connect.js';
 import { renderTransfersList } from './ui/transfers.js';
 import { DevToolsPanel } from './ui/devtools.js';
+import { generateDeviceName } from './names.js';
 
 const SETTINGS_KEY = 'fero-settings-v1';
-
-function detectDeviceName() {
-  const ua = navigator.userAgent || '';
-  if (/iPhone/i.test(ua)) return 'iPhone';
-  if (/iPad/i.test(ua)) return 'iPad';
-  if (/Android/i.test(ua)) return 'Android Device';
-  if (/Macintosh/i.test(ua)) return 'Mac';
-  if (/Windows/i.test(ua)) return 'Windows PC';
-  if (/Linux/i.test(ua)) return 'Linux PC';
-  return 'My Device';
-}
+const APP_VERSION = '1.1.0';
+const GENERIC_OLD_NAMES = new Set(['iPhone', 'iPad', 'Android Device', 'Mac', 'Windows PC', 'Linux PC', 'My Device']);
 
 function loadSettings() {
+  const newId = uid('dev');
   const defaults = {
-    deviceId: uid('dev'),
-    deviceName: detectDeviceName(),
+    deviceId: newId,
+    deviceName: generateDeviceName(newId),
+    deviceNameCustomized: false,
     theme: 'system', // system | light | dark
+    devUnlocked: false,
     devMode: false,
     usePublicStun: false,
     customStunUrls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'],
@@ -51,12 +46,21 @@ function loadSettings() {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw);
-    return {
+    const merged = {
       ...defaults,
       ...parsed,
       perms: { ...defaults.perms, ...(parsed.perms || {}) },
       tuning: { ...defaults.tuning, ...(parsed.tuning || {}) },
     };
+    // Upgrade untouched generic OS labels from v1.0.x to a memorable unique name
+    if (!merged.deviceNameCustomized && (!merged.deviceName || GENERIC_OLD_NAMES.has(merged.deviceName))) {
+      merged.deviceName = generateDeviceName(merged.deviceId);
+    }
+    if (!merged.devUnlocked) {
+      merged.devMode = false;
+      merged.usePublicStun = false;
+    }
+    return merged;
   } catch {
     return defaults;
   }
@@ -68,7 +72,8 @@ function saveSettings() {
 }
 
 function getEffectiveIceServers() {
-  if (!settings.usePublicStun) return [];
+  // Strictly offline/LAN only unless Developer Mode is unlocked AND STUN is explicitly enabled
+  if (!settings.devUnlocked || !settings.usePublicStun) return [];
   const urls = (settings.customStunUrls || []).filter(Boolean);
   return urls.length ? [{ urls }] : [];
 }
@@ -193,6 +198,7 @@ const devtools = new DevToolsPanel(document.getElementById('devtools-dock'), {
   updateTuning: (patch) => {
     if ('compressSignal' in patch) settings.compressSignal = patch.compressSignal;
     if ('customStunUrls' in patch) settings.customStunUrls = patch.customStunUrls;
+    if ('usePublicStun' in patch) settings.usePublicStun = Boolean(patch.usePublicStun);
     const tKeys = ['chunkSize', 'highWaterMark', 'verifyHash', 'faultDelayMs', 'faultDropPct'];
     for (const k of tKeys) {
       if (k in patch) settings.tuning[k] = patch[k];
@@ -201,6 +207,7 @@ const devtools = new DevToolsPanel(document.getElementById('devtools-dock'), {
     logger.info('app', 'Updated protocol tuning', patch);
   },
   onClose: () => toggleDevMode(false),
+  onLock: () => lockDevMode(),
   onVaultChanged: () => refreshLocal(),
   onToast: showToast,
 });
@@ -240,7 +247,6 @@ function initIcons() {
   put('ico-install', 'downloadApp', 16);
   put('ico-connect', 'link', 16);
   put('ico-transfers', 'swap', 16);
-  put('ico-devtools', 'terminal', 16);
   put('btn-settings', 'settings', 17);
   put('ico-local-search', 'search', 13);
   put('ico-remote-search', 'search', 13);
@@ -251,7 +257,7 @@ function initIcons() {
   put('mico-files', 'folder', 20);
   put('mico-connect', 'link', 20);
   put('mico-transfers', 'swap', 20);
-  put('mico-dev', 'terminal', 20);
+  put('mico-settings', 'settings', 20);
 }
 
 /* Local & Remote Data Loading */
@@ -440,7 +446,7 @@ function renderLocalPane() {
           origin: 'local',
           getBlob: () => src.adapter.getFileBlob(entry.path),
           canSend: transport.isOpen,
-          devMode: settings.devMode,
+          devMode: settings.devUnlocked && settings.devMode,
           onSendOrPull: (e) => sendLocalEntries([e]),
           onToast: showToast,
         });
@@ -566,17 +572,13 @@ function renderRemotePane() {
   const disconnectedState = !connected
     ? el('div', { class: 'empty-state' },
         el('div', { class: 'empty-icon-wrap accent' }, icon('swap', 24)),
-        el('h2', null, 'Pair another device'),
-        el('p', null, 'Browse another device\'s shared shelf and transfer files directly over WebRTC — zero backend, zero accounts, works on Wi-Fi or across tabs.'),
+        el('h2', null, 'Connect a device'),
+        el('p', null, 'Browse another device\'s shared files and send items directly over your local Wi-Fi or across tabs — no backend or account needed.'),
         el('div', { class: 'empty-actions' },
           el('button', {
             class: 'btn btn-primary',
-            onClick: () => openConnect('direct'),
-          }, icon('qr', 15), 'Pair via QR / Code'),
-          el('button', {
-            class: 'btn btn-secondary',
-            onClick: () => openConnect('same'),
-          }, icon('laptop', 15), 'Link Another Tab')
+            onClick: () => openConnect(),
+          }, icon('link', 15), 'Connect')
         )
       )
     : null;
@@ -607,7 +609,7 @@ function renderRemotePane() {
           origin: 'remote',
           getRemoteSlice: (maxBytes) => protocol.fetchRemotePreview(entry.path, maxBytes),
           canSend: true,
-          devMode: settings.devMode,
+          devMode: settings.devUnlocked && settings.devMode,
           onSendOrPull: (e) => pullRemoteEntries([e], false),
           onToast: showToast,
         });
@@ -633,8 +635,8 @@ function renderRemotePane() {
     ? `${state.remoteEntries.length} ${state.remoteEntries.length === 1 ? 'item' : 'items'}`
     : 'Not connected';
   document.getElementById('remote-footer-right').textContent = connected
-    ? (transport.mode === 'broadcast' ? 'Tab IPC · BroadcastChannel' : 'Direct P2P · WebRTC')
-    : 'Zero backend';
+    ? (transport.mode === 'broadcast' ? 'Same-device link' : (settings.devUnlocked && settings.usePublicStun ? 'Direct P2P (STUN)' : 'Direct LAN'))
+    : 'Offline / LAN';
 }
 
 function updateConnectionUI() {
@@ -645,16 +647,16 @@ function updateConnectionUI() {
   if (transport.isOpen) {
     pill.classList.add('connected');
     const name = protocol.remoteInfo?.deviceName || transport.remotePeerName || 'Peer';
-    const modeLabel = transport.mode === 'broadcast' ? 'Tab' : 'P2P';
+    const modeLabel = transport.mode === 'broadcast' ? 'Tab' : 'LAN';
     txt.textContent = `${modeLabel} · ${name}`;
   } else if (transport.state === 'connecting' || transport.state === 'gathering' || transport.state === 'waiting') {
     pill.classList.add('connecting');
     txt.textContent =
-      transport.state === 'gathering' ? 'Gathering ICE…' :
+      transport.state === 'gathering' ? 'Preparing invite…' :
       transport.state === 'waiting' ? 'Waiting for reply' :
       'Connecting…';
   } else {
-    txt.textContent = 'Not paired';
+    txt.textContent = settings.deviceName;
   }
   renderLocalPane();
   renderRemotePane();
@@ -800,7 +802,7 @@ async function addFilesToLocal(fileItems) {
 
 async function sendLocalEntries(entries) {
   if (!transport.isOpen) {
-    openConnect('direct');
+    openConnect();
     return;
   }
   const src = getActiveLocalSource();
@@ -963,17 +965,11 @@ async function shareLocalEntries(entries) {
 }
 
 /* Modals & Drawers */
-function openConnect(tab = 'direct', prefillOffer = '') {
+function openConnect(prefillOffer = '') {
   openConnectModal({
     transport,
-    initialTab: tab,
     prefillOffer,
     getSettings: () => settings,
-    onUpdateStunToggle: (checked) => {
-      settings.usePublicStun = checked;
-      saveSettings();
-      logger.info('app', `Public STUN ${checked ? 'enabled' : 'disabled (LAN only)'}`);
-    },
     onExportVaultZip: exportEntireVaultZip,
     onToast: showToast,
   });
@@ -1055,6 +1051,93 @@ function openSettingsModal() {
     )
   );
 
+  // Subtle 7-tap unlock on version label inside About (keeps Developer Mode out of sight)
+  let devTapCount = 0;
+  let devTapReset = null;
+  const onVersionTap = () => {
+    if (settings.devUnlocked) return;
+    devTapCount++;
+    clearTimeout(devTapReset);
+    devTapReset = setTimeout(() => { devTapCount = 0; }, 2200);
+    if (devTapCount >= 5 && devTapCount < 7) {
+      const left = 7 - devTapCount;
+      showToast(`${left} more ${left === 1 ? 'tap' : 'taps'} to unlock developer options`, 'default', 1600);
+    } else if (devTapCount >= 7) {
+      devTapCount = 0;
+      settings.devUnlocked = true;
+      saveSettings();
+      toggleDevMode(true);
+      close();
+      showToast('Developer Mode unlocked', 'ok');
+    }
+  };
+
+  const modalBody = el('div', { class: 'modal-body' },
+    el('div', { class: 'field' },
+      el('label', null, 'Device Display Name'),
+      el('div', { class: 'row-inline', style: { flexWrap: 'nowrap' } },
+        nameInput,
+        el('button', {
+          class: 'btn btn-ghost btn-sm',
+          title: 'Generate a new friendly name',
+          onClick: () => {
+            const next = generateDeviceName();
+            nameInput.value = next;
+            settings.deviceName = next;
+            settings.deviceNameCustomized = false;
+            saveSettings();
+            updateConnectionUI();
+            showToast(`Renamed to ${next}`, 'ok');
+          },
+        }, icon('refresh', 13)),
+        el('button', {
+          class: 'btn btn-secondary btn-sm',
+          onClick: () => {
+            const v = nameInput.value.trim();
+            if (!v) return;
+            settings.deviceName = v;
+            settings.deviceNameCustomized = true;
+            saveSettings();
+            updateConnectionUI();
+            showToast('Device name updated', 'ok');
+          },
+        }, 'Save')
+      )
+    ),
+    el('div', { class: 'field' }, el('label', null, 'Appearance'), themeSeg),
+    el('div', { class: 'divider' }),
+    el('div', { class: 'field' },
+      el('label', null, 'Peer Permissions (What connected devices can do on your shelf)'),
+      makePermSwitch('Allow browsing my shelf', 'Peers can list folders and preview files.', 'browse'),
+      makePermSwitch('Allow uploading files', 'Peers can send files and create folders.', 'upload'),
+      makePermSwitch('Allow deleting & renaming', 'Off by default for safety.', 'delete')
+    ),
+    settings.devUnlocked ? el('div', { class: 'divider' }) : null,
+    settings.devUnlocked ? el('div', { class: 'switch-row' },
+      el('div', { class: 'switch-info' },
+        el('span', { class: 'switch-title' }, 'Developer Mode'),
+        el('span', { class: 'switch-desc' }, 'Show diagnostics console, SDP inspector & internet STUN option.')
+      ),
+      el('label', { class: 'switch' },
+        el('input', {
+          type: 'checkbox',
+          checked: Boolean(settings.devMode),
+          onChange: (ev) => toggleDevMode(ev.target.checked),
+        }),
+        el('span', { class: 'switch-track' })
+      )
+    ) : null,
+    el('div', { class: 'divider' }),
+    el('div', { class: 'about-row' },
+      el('span', null, 'About Fero'),
+      el('button', {
+        type: 'button',
+        class: 'about-version-btn mono',
+        onClick: onVersionTap,
+      }, `v${APP_VERSION} · Offline-first`)
+    )
+  );
+
   const backdrop = el('div', {
     class: 'modal-backdrop',
     onClick: (ev) => { if (ev.target === backdrop) close(); },
@@ -1064,47 +1147,7 @@ function openSettingsModal() {
         el('h2', { class: 'modal-title' }, 'Settings'),
         el('button', { class: 'btn-icon', 'aria-label': 'Close settings', onClick: close }, icon('x', 18))
       ),
-      el('div', { class: 'modal-body' },
-        el('div', { class: 'field' },
-          el('label', null, 'Device Display Name'),
-          el('div', { class: 'row-inline', style: { flexWrap: 'nowrap' } },
-            nameInput,
-            el('button', {
-              class: 'btn btn-secondary btn-sm',
-              onClick: () => {
-                const v = nameInput.value.trim();
-                if (!v) return;
-                settings.deviceName = v;
-                saveSettings();
-                showToast('Device name updated', 'ok');
-              },
-            }, 'Save')
-          )
-        ),
-        el('div', { class: 'field' }, el('label', null, 'Appearance'), themeSeg),
-        el('div', { class: 'divider' }),
-        el('div', { class: 'field' },
-          el('label', null, 'Peer Permissions (What connected devices can do on your shelf)'),
-          makePermSwitch('Allow browsing my shelf', 'Peers can list folders and preview files.', 'browse'),
-          makePermSwitch('Allow uploading files', 'Peers can send files and create folders.', 'upload'),
-          makePermSwitch('Allow deleting & renaming', 'Off by default for safety.', 'delete')
-        ),
-        el('div', { class: 'divider' }),
-        el('div', { class: 'switch-row' },
-          el('div', { class: 'switch-info' },
-            el('span', { class: 'switch-title' }, 'Developer Mode'),
-            el('span', { class: 'switch-desc' }, 'Show live logs, WebRTC stats, SDP inspector & tuning.')
-          ),
-          el('label', { class: 'switch' },
-            el('input', {
-              type: 'checkbox',
-              checked: Boolean(settings.devMode),
-              onChange: (ev) => toggleDevMode(ev.target.checked),
-            }),
-            el('span', { class: 'switch-track' })
-          )
-        )
-      ),
+      modalBody,
       el('div', { class: 'modal-footer' },
         el('button', { class: 'btn btn-primary btn-sm', onClick: close }, 'Done')
       )
@@ -1114,18 +1157,28 @@ function openSettingsModal() {
 }
 
 function toggleDevMode(forceVal) {
+  if (!settings.devUnlocked) {
+    settings.devMode = false;
+    devtools.close();
+    return;
+  }
   settings.devMode = typeof forceVal === 'boolean' ? forceVal : !settings.devMode;
   saveSettings();
-  const btn = document.getElementById('btn-devtools');
-  const mBtn = document.getElementById('mnav-dev');
-  btn.classList.toggle('active', settings.devMode);
-  btn.setAttribute('aria-pressed', String(settings.devMode));
-  mBtn.classList.toggle('active', settings.devMode);
   if (settings.devMode) {
     devtools.open();
   } else {
     devtools.close();
   }
+}
+
+function lockDevMode() {
+  settings.devUnlocked = false;
+  settings.devMode = false;
+  settings.usePublicStun = false;
+  saveSettings();
+  devtools.close();
+  renderRemotePane();
+  showToast('Developer Mode hidden (Offline / LAN only restored)', 'info');
 }
 
 /* Drag & Drop Recursive Entry Extraction */
@@ -1313,10 +1366,9 @@ function showUpdateBanner(worker) {
 
 /* Bind UI Event Listeners */
 function bindEvents() {
-  document.getElementById('btn-status-pill').addEventListener('click', () => openConnect(transport.mode === 'broadcast' ? 'same' : 'direct'));
-  document.getElementById('btn-connect').addEventListener('click', () => openConnect('direct'));
+  document.getElementById('btn-status-pill').addEventListener('click', () => openConnect());
+  document.getElementById('btn-connect').addEventListener('click', () => openConnect());
   document.getElementById('btn-transfers').addEventListener('click', openTransfersDrawer);
-  document.getElementById('btn-devtools').addEventListener('click', () => toggleDevMode());
   document.getElementById('btn-settings').addEventListener('click', openSettingsModal);
   document.getElementById('btn-theme').addEventListener('click', () => {
     const cur = document.documentElement.dataset.theme;
@@ -1332,9 +1384,9 @@ function bindEvents() {
     if (settings.devMode) toggleDevMode(false);
     closeTransfersDrawer();
   });
-  document.getElementById('mnav-connect').addEventListener('click', () => openConnect('direct'));
+  document.getElementById('mnav-connect').addEventListener('click', () => openConnect());
   document.getElementById('mnav-transfers').addEventListener('click', openTransfersDrawer);
-  document.getElementById('mnav-dev').addEventListener('click', () => toggleDevMode());
+  document.getElementById('mnav-settings').addEventListener('click', openSettingsModal);
 
   // Source tabs
   document.getElementById('src-tab-vault').addEventListener('click', () => {
@@ -1418,9 +1470,9 @@ function bindEvents() {
   transport.on('state', () => updateConnectionUI());
   transport.on('close', () => updateConnectionUI());
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts (Dev Mode toggle active only once unlocked in Settings -> About)
   window.addEventListener('keydown', (ev) => {
-    if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'd') {
+    if (settings.devUnlocked && (ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'd') {
       ev.preventDefault();
       toggleDevMode();
     } else if (ev.key === 'Escape' && drawerBackdropEl) {
@@ -1455,26 +1507,27 @@ async function start() {
   }
 
   transport.startDiscovery();
-  if (settings.devMode) toggleDevMode(true);
+  if (settings.devUnlocked && settings.devMode) toggleDevMode(true);
   updateConnectionUI();
   await refreshLocal();
 
-  // Handle URL hash shortcuts (#join=..., #connect, #dev)
+  // Handle URL hash shortcuts (#join=..., #connect)
   const hash = window.location.hash || '';
   if (hash.startsWith('#join=')) {
     const token = hash.slice(6);
     history.replaceState(null, '', window.location.pathname + window.location.search);
-    openConnect('direct', token);
+    openConnect(token);
   } else if (hash === '#connect') {
     history.replaceState(null, '', window.location.pathname + window.location.search);
-    openConnect('direct');
-  } else if (hash === '#dev') {
+    openConnect();
+  } else if (hash === '#dev' && settings.devUnlocked) {
     history.replaceState(null, '', window.location.pathname + window.location.search);
     toggleDevMode(true);
   }
 
   logger.info('app', 'Fero initialized', {
     deviceName: settings.deviceName,
+    offlineLanOnly: !settings.devUnlocked || !settings.usePublicStun,
     secureContext: window.isSecureContext,
   });
 }

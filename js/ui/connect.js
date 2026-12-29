@@ -1,22 +1,22 @@
-/* Fero Connect / Pair Modal — Same-Device Tabs, Serverless WebRTC QR/Code, & Offline ZIP */
+/* Fero Simplified Connect Modal — Unique Identity, Auto-Tab Link, Ultra-Compact QR Invite/Reply */
 import { el, clearEl, copyText, downloadBlob, formatBytes } from '../utils.js';
 import { createQrSvgElement } from '../qr.js';
 import { buildJoinUrl } from '../codec.js';
+import { deviceColor, deviceInitials } from '../names.js';
 import { icon } from './icons.js';
 
 export function openConnectModal({
   transport,
-  initialTab = 'direct',
   prefillOffer = '',
   getSettings,
-  onUpdateStunToggle,
   onExportVaultZip,
   onToast,
 }) {
-  let activeTab = prefillOffer ? 'direct' : initialTab;
-  let directRole = prefillOffer ? 'join' : 'host'; // 'host' | 'join'
+  // views: 'home' | 'invite' | 'join' | 'reply'
+  let view = prefillOffer ? 'reply' : 'home';
   let offerSignal = null;
   let answerSignal = null;
+  let replyPeerName = '';
   let cameraStream = null;
   let scanRaf = 0;
 
@@ -40,19 +40,25 @@ export function openConnectModal({
   };
   document.addEventListener('keydown', onKey);
 
-  const tabContent = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } });
-  const segSame = el('button', { onClick: () => switchTab('same') }, icon('laptop', 14), 'Same Device');
-  const segDirect = el('button', { onClick: () => switchTab('direct') }, icon('qr', 14), 'Direct QR / Code');
-  const segPkg = el('button', { onClick: () => switchTab('package') }, icon('archive', 14), 'Offline ZIP');
+  const settings = getSettings();
+  const internetEnabled = Boolean(settings.devUnlocked && settings.usePublicStun);
 
-  const switchTab = (tab) => {
-    stopCamera();
-    activeTab = tab;
-    segSame.classList.toggle('active', tab === 'same');
-    segDirect.classList.toggle('active', tab === 'direct');
-    segPkg.classList.toggle('active', tab === 'package');
-    renderTab();
-  };
+  const identityRow = el('div', { class: 'identity-strip' },
+    el('div', {
+      class: 'device-avatar',
+      style: { background: deviceColor(settings.deviceId) },
+    }, deviceInitials(settings.deviceName)),
+    el('div', { class: 'identity-info' },
+      el('span', { class: 'identity-label' }, 'This device'),
+      el('strong', { class: 'identity-name' }, settings.deviceName)
+    ),
+    el('span', {
+      class: `badge ${internetEnabled ? 'warn' : 'ok'}`,
+      title: internetEnabled
+        ? 'Cross-network STUN enabled in Developer Mode'
+        : 'Offline / local Wi-Fi only — zero external servers',
+    }, internetEnabled ? 'Internet STUN' : 'Offline / LAN')
+  );
 
   const statusLine = el('div', { class: 'callout info hidden' });
   const setStatus = (msg, kind = 'info') => {
@@ -66,85 +72,31 @@ export function openConnectModal({
     statusLine.appendChild(el('span', null, msg));
   };
 
-  function renderSameTab() {
-    clearEl(tabContent);
-    const peers = transport.getDiscoveredPeers();
-    const listWrap = el('div', { class: 'peer-list' });
+  const contentEl = el('div', { class: 'connect-content' });
 
-    if (peers.length === 0) {
-      listWrap.appendChild(
-        el('div', { class: 'callout' },
-          icon('info', 15),
-          el('div', null,
-            'No other Fero tabs detected yet. Open Fero in a second browser tab or window on this device to link instantly with zero network required.'
-          )
-        )
-      );
-    } else {
-      for (const p of peers) {
-        const isCurrent = transport.isOpen && transport.mode === 'broadcast' && transport.remotePeerId === p.id;
-        listWrap.appendChild(
-          el('div', { class: 'peer-item' },
-            el('div', { class: 'peer-item-info' },
-              el('span', { class: 'peer-item-name' }, p.name),
-              el('span', { class: 'peer-item-meta mono' }, `Tab ID: ${p.id.slice(-8)} · BroadcastChannel`)
-            ),
-            isCurrent
-              ? el('span', { class: 'badge ok' }, 'Connected')
-              : el('button', {
-                  class: 'btn btn-primary btn-sm',
-                  onClick: () => {
-                    try {
-                      transport.connectBroadcastPeer(p.id, p.name);
-                      setStatus(`Linking with "${p.name}"…`, 'info');
-                    } catch (err) {
-                      setStatus(err.message, 'warn');
-                    }
-                  },
-                }, icon('link', 13), 'Connect')
-          )
-        );
-      }
-    }
-
-    tabContent.appendChild(listWrap);
-    tabContent.appendChild(
-      el('div', { class: 'row-inline', style: { justifyContent: 'space-between' } },
-        el('button', {
-          class: 'btn btn-secondary btn-sm',
-          onClick: () => window.open(window.location.href.split('#')[0], '_blank', 'noopener'),
-        }, icon('plus', 13), 'Open New Tab'),
-        transport.isOpen ? el('button', {
-          class: 'btn btn-danger-soft btn-sm',
-          onClick: () => { transport.disconnect(true); setStatus('Disconnected.', 'info'); renderTab(); },
-        }, icon('unlink', 13), 'Disconnect') : null
-      )
-    );
-  }
-
-  function renderQrSlot(container, token) {
-    clearEl(container);
+  function renderQrInto(box, token, placeholderText = 'Preparing QR code…') {
+    clearEl(box);
     if (!token) {
-      container.appendChild(el('div', { class: 'qr-box-placeholder' }, 'Code will appear here'));
+      box.appendChild(el('div', { class: 'qr-box-placeholder' }, placeholderText));
       return null;
     }
     const qr = createQrSvgElement(token, 2);
     if (!qr) {
-      container.appendChild(el('div', { class: 'qr-box-placeholder' }, 'Payload exceeds QR capacity (>2.9 KB). Use Copy Code or .fero file instead.'));
+      box.appendChild(el('div', { class: 'qr-box-placeholder' }, 'Too large for QR — use Copy Link or Save File below.'));
       return null;
     }
-    container.appendChild(qr.svg);
+    box.appendChild(qr.svg);
     return qr;
   }
 
-  async function startCameraScanner(onResult, containerEl) {
+  async function startCamera(camBox, onDecode) {
     stopCamera();
     if (!navigator.mediaDevices?.getUserMedia) {
-      setStatus('Camera access unavailable in this browser/context (requires HTTPS). Paste the code or import a .fero file.', 'warn');
+      setStatus('Camera unavailable here. Paste the link or code, or pick the .fero file.', 'warn');
       return;
     }
     if (typeof window.BarcodeDetector === 'undefined') {
-      setStatus('Built-in QR camera decoding (BarcodeDetector) is not supported on this browser. Paste the code, open the link, or import a .fero file.', 'warn');
+      setStatus('QR camera scanning is not supported in this browser. Paste the link or code, or import the .fero file.', 'warn');
       return;
     }
     try {
@@ -153,340 +105,416 @@ export function openConnectModal({
       const video = el('video', { autoplay: true, muted: true, playsinline: true });
       video.srcObject = cameraStream;
       await video.play();
-      clearEl(containerEl);
-      containerEl.classList.remove('hidden');
-      containerEl.appendChild(video);
+      clearEl(camBox);
+      camBox.classList.remove('hidden');
+      camBox.appendChild(video);
 
-      const scan = async () => {
+      const tick = async () => {
         if (!cameraStream) return;
         try {
           const codes = await detector.detect(video);
           if (codes.length > 0 && codes[0].rawValue) {
             stopCamera();
-            containerEl.classList.add('hidden');
-            clearEl(containerEl);
-            onResult(codes[0].rawValue);
+            camBox.classList.add('hidden');
+            clearEl(camBox);
+            onDecode(codes[0].rawValue);
             return;
           }
         } catch { /* keep scanning */ }
-        scanRaf = requestAnimationFrame(scan);
+        scanRaf = requestAnimationFrame(tick);
       };
-      scanRaf = requestAnimationFrame(scan);
+      scanRaf = requestAnimationFrame(tick);
     } catch (err) {
       stopCamera();
-      setStatus(`Camera error: ${err.message || err}`, 'warn');
+      setStatus(`Could not open camera: ${err.message || err}`, 'warn');
     }
   }
 
-  function renderDirectTab() {
-    clearEl(tabContent);
-    const settings = getSettings();
-
-    const roleSeg = el('div', { class: 'segmented' },
-      el('button', {
-        class: directRole === 'host' ? 'active' : '',
-        onClick: () => { stopCamera(); directRole = 'host'; renderDirectTab(); },
-      }, '1. Create Invite (Host)'),
-      el('button', {
-        class: directRole === 'join' ? 'active' : '',
-        onClick: () => { stopCamera(); directRole = 'join'; renderDirectTab(); },
-      }, '2. Join with Invite')
-    );
-    tabContent.appendChild(roleSeg);
-
-    const stunChecked = Boolean(settings.usePublicStun);
-    tabContent.appendChild(
-      el('div', { class: 'switch-row', style: { padding: '4px 0', borderBottom: 'none' } },
-        el('div', { class: 'switch-info' },
-          el('span', { class: 'switch-title', style: { fontSize: 'var(--text-xs)' } }, 'Use public STUN for cross-network pairing'),
-          el('span', { class: 'switch-desc' }, 'Off = 100% offline LAN/hotspot only. Files never touch any server either way.')
-        ),
-        el('label', { class: 'switch' },
-          el('input', {
-            type: 'checkbox',
-            checked: stunChecked,
-            onChange: (ev) => onUpdateStunToggle(ev.target.checked),
-          }),
-          el('span', { class: 'switch-track' })
-        )
-      )
-    );
-
-    const fileInputHelper = (onText) => {
-      const inp = el('input', { type: 'file', accept: '.fero,.json,.txt', class: 'hidden' });
-      inp.onchange = async () => {
-        const f = inp.files?.[0];
-        if (!f) return;
-        const txt = await f.text();
-        onText(txt);
-      };
-      document.body.appendChild(inp);
-      inp.click();
-      setTimeout(() => inp.remove(), 30000);
+  function pickSignalFile(onText) {
+    const inp = el('input', { type: 'file', accept: '.fero,.json,.txt', class: 'hidden' });
+    inp.onchange = async () => {
+      const f = inp.files?.[0];
+      if (!f) return;
+      onText(await f.text());
     };
-
-    const camBox = el('div', { class: 'camera-scan-box hidden' });
-
-    if (directRole === 'host') {
-      const qrBox = el('div', { class: 'qr-box' });
-      const qrMetaInfo = el('p', { class: 'hint' }, 'Generate a one-time WebRTC invite code (no backend needed).');
-      const offerOut = el('textarea', {
-        class: 'textarea',
-        readonly: true,
-        placeholder: 'Invite token will appear here…',
-        value: offerSignal?.token || '',
-      });
-      const replyIn = el('textarea', {
-        class: 'textarea',
-        placeholder: 'Paste the Reply code from the other device…',
-      });
-
-      const genBtn = el('button', {
-        class: 'btn btn-primary btn-sm',
-        onClick: async () => {
-          genBtn.disabled = true;
-          genBtn.textContent = 'Gathering ICE…';
-          setStatus('Collecting direct WebRTC network addresses…', 'info');
-          try {
-            offerSignal = await transport.createOfferInvite();
-            offerOut.value = offerSignal.token;
-            const qr = renderQrSlot(qrBox, offerSignal.token);
-            const candLabel = `${offerSignal.candidates.length} ${offerSignal.candidates.length === 1 ? 'candidate' : 'candidates'}`;
-            qrMetaInfo.textContent = `Ready (${offerSignal.encodedLength} chars, ${candLabel}${qr ? `, QR v${qr.version}` : ''}). Share this with the other device.`;
-            setStatus('Invite ready! Scan or copy it to the other device, then paste its Reply below.', 'ok');
-          } catch (err) {
-            setStatus(err.message || 'Failed to create invite.', 'warn');
-          } finally {
-            genBtn.disabled = false;
-            genBtn.textContent = offerSignal ? 'Regenerate Invite' : 'Create Invite';
-          }
-        },
-      }, offerSignal ? 'Regenerate Invite' : 'Create Invite');
-
-      if (offerSignal) {
-        const qr = renderQrSlot(qrBox, offerSignal.token);
-        qrMetaInfo.textContent = `Ready (${offerSignal.encodedLength} chars, ${offerSignal.candidates.length} candidates${qr ? `, QR v${qr.version}` : ''}).`;
-      } else {
-        renderQrSlot(qrBox, '');
-      }
-
-      const applyReply = async (rawText) => {
-        try {
-          setStatus('Establishing direct P2P channel…', 'info');
-          await transport.applyAnswer(rawText);
-          setStatus('Reply applied — completing peer handshake…', 'info');
-        } catch (err) {
-          setStatus(err.message || 'Invalid reply code.', 'warn');
-        }
-      };
-
-      tabContent.appendChild(
-        el('div', { class: 'step-card' },
-          el('div', { class: 'step-heading' }, el('span', { class: 'step-num' }, '1'), 'Share this Invite with the other device'),
-          el('div', { class: 'qr-layout' },
-            qrBox,
-            el('div', { class: 'qr-meta' },
-              qrMetaInfo,
-              offerOut,
-              el('div', { class: 'row-inline' },
-                genBtn,
-                el('button', {
-                  class: 'btn btn-secondary btn-sm',
-                  onClick: async () => {
-                    if (!offerSignal) return;
-                    await copyText(offerSignal.token);
-                    onToast('Invite code copied', 'ok');
-                  },
-                }, icon('copy', 13), 'Copy Code'),
-                el('button', {
-                  class: 'btn btn-secondary btn-sm',
-                  onClick: async () => {
-                    if (!offerSignal) return;
-                    const url = buildJoinUrl(offerSignal.token);
-                    await copyText(url);
-                    onToast('Join link copied (#hash stays local)', 'ok');
-                  },
-                }, 'Copy Link'),
-                el('button', {
-                  class: 'btn btn-ghost btn-sm',
-                  onClick: () => {
-                    if (!offerSignal) return;
-                    const blob = new Blob([JSON.stringify({ app: 'Fero', type: 'offer', token: offerSignal.token })], { type: 'application/json' });
-                    downloadBlob(blob, 'invite.fero');
-                  },
-                }, icon('download', 13), '.fero'),
-                navigator.share ? el('button', {
-                  class: 'btn btn-ghost btn-sm',
-                  onClick: () => {
-                    if (!offerSignal) return;
-                    navigator.share({ title: 'Fero Invite', text: offerSignal.token }).catch(() => {});
-                  },
-                }, icon('share', 13), 'Share') : null
-              )
-            )
-          )
-        )
-      );
-
-      tabContent.appendChild(
-        el('div', { class: 'step-card' },
-          el('div', { class: 'step-heading' }, el('span', { class: 'step-num' }, '2'), 'Paste or scan the Reply code'),
-          replyIn,
-          camBox,
-          el('div', { class: 'row-inline' },
-            el('button', {
-              class: 'btn btn-primary btn-sm',
-              onClick: () => applyReply(replyIn.value),
-            }, icon('link', 13), 'Connect Peer'),
-            el('button', {
-              class: 'btn btn-secondary btn-sm',
-              onClick: () => startCameraScanner((val) => { replyIn.value = val; applyReply(val); }, camBox),
-            }, icon('camera', 13), 'Scan QR'),
-            el('button', {
-              class: 'btn btn-ghost btn-sm',
-              onClick: () => fileInputHelper((txt) => { replyIn.value = txt; applyReply(txt); }),
-            }, 'Import .fero')
-          )
-        )
-      );
-      return;
-    }
-
-    // JOINER ROLE
-    const inviteIn = el('textarea', {
-      class: 'textarea',
-      placeholder: 'Paste the Host Invite code or #join= link here…',
-      value: prefillOffer || '',
-    });
-    const qrBox = el('div', { class: 'qr-box' });
-    const replyOut = el('textarea', {
-      class: 'textarea',
-      readonly: true,
-      placeholder: 'Your Reply code will appear here…',
-      value: answerSignal?.token || '',
-    });
-    renderQrSlot(qrBox, answerSignal?.token || '');
-
-    const acceptBtn = el('button', {
-      class: 'btn btn-primary btn-sm',
-      onClick: async () => {
-        const val = inviteIn.value.trim();
-        if (!val) { setStatus('Paste the Host Invite code first.', 'warn'); return; }
-        acceptBtn.disabled = true;
-        acceptBtn.textContent = 'Generating Reply…';
-        setStatus('Reading Invite and gathering network candidates…', 'info');
-        try {
-          answerSignal = await transport.acceptOfferAndCreateAnswer(val);
-          replyOut.value = answerSignal.token;
-          renderQrSlot(qrBox, answerSignal.token);
-          setStatus(`Reply ready for "${answerSignal.peerName}". Send this back to the Host to finish connecting.`, 'ok');
-        } catch (err) {
-          setStatus(err.message || 'Invalid Invite code.', 'warn');
-        } finally {
-          acceptBtn.disabled = false;
-          acceptBtn.textContent = 'Accept & Generate Reply';
-        }
-      },
-    }, 'Accept & Generate Reply');
-
-    tabContent.appendChild(
-      el('div', { class: 'step-card' },
-        el('div', { class: 'step-heading' }, el('span', { class: 'step-num' }, '1'), 'Enter the Host Invite code'),
-        inviteIn,
-        camBox,
-        el('div', { class: 'row-inline' },
-          acceptBtn,
-          el('button', {
-            class: 'btn btn-secondary btn-sm',
-            onClick: () => startCameraScanner((val) => { inviteIn.value = val; }, camBox),
-          }, icon('camera', 13), 'Scan QR'),
-          el('button', {
-            class: 'btn btn-ghost btn-sm',
-            onClick: () => fileInputHelper((txt) => { inviteIn.value = txt; }),
-          }, 'Import .fero')
-        )
-      )
-    );
-
-    tabContent.appendChild(
-      el('div', { class: 'step-card' },
-        el('div', { class: 'step-heading' }, el('span', { class: 'step-num' }, '2'), 'Send this Reply back to the Host'),
-        el('div', { class: 'qr-layout' },
-          qrBox,
-          el('div', { class: 'qr-meta' },
-            replyOut,
-            el('div', { class: 'row-inline' },
-              el('button', {
-                class: 'btn btn-secondary btn-sm',
-                onClick: async () => {
-                  if (!answerSignal) return;
-                  await copyText(answerSignal.token);
-                  onToast('Reply code copied', 'ok');
-                },
-              }, icon('copy', 13), 'Copy Reply'),
-              el('button', {
-                class: 'btn btn-ghost btn-sm',
-                onClick: () => {
-                  if (!answerSignal) return;
-                  const blob = new Blob([JSON.stringify({ app: 'Fero', type: 'answer', token: answerSignal.token })], { type: 'application/json' });
-                  downloadBlob(blob, 'reply.fero');
-                },
-              }, icon('download', 13), '.fero'),
-              navigator.share ? el('button', {
-                class: 'btn btn-ghost btn-sm',
-                onClick: () => {
-                  if (!answerSignal) return;
-                  navigator.share({ title: 'Fero Reply', text: answerSignal.token }).catch(() => {});
-                },
-              }, icon('share', 13), 'Share') : null
-            )
-          )
-        )
-      )
-    );
+    document.body.appendChild(inp);
+    inp.click();
+    setTimeout(() => inp.remove(), 30000);
   }
 
-  function renderPackageTab() {
-    clearEl(tabContent);
-    tabContent.appendChild(
-      el('div', { class: 'callout' },
-        icon('archive', 16),
-        el('div', null, 'Bundle your entire Vault as a single standard .zip archive (STORE mode — fast, zero CPU overhead). Move it via USB, AirDrop, Bluetooth, or messaging apps without pairing.')
+  /* Smart auto-handler: accepts Invite or Reply tokens seamlessly */
+  async function handleSmartPaste(rawText) {
+    const val = String(rawText || '').trim();
+    if (!val) return;
+    try {
+      const { decodeSignal } = await import('../codec.js');
+      const decoded = await decodeSignal(val);
+      if (decoded.t === 'answer') {
+        setStatus('Connecting…', 'info');
+        await transport.applyAnswer(val);
+      } else {
+        await acceptInviteAndShowReply(val);
+      }
+    } catch (err) {
+      setStatus(err.message || 'Could not read that code.', 'warn');
+    }
+  }
+
+  async function acceptInviteAndShowReply(inviteToken) {
+    stopCamera();
+    view = 'reply';
+    clearEl(contentEl);
+    setStatus('Preparing your reply code…', 'info');
+    const qrBox = el('div', { class: 'qr-box qr-box-lg' });
+    renderQrInto(qrBox, '', 'Generating reply QR…');
+    contentEl.appendChild(el('div', { class: 'qr-center-stack' }, qrBox));
+
+    try {
+      answerSignal = await transport.acceptOfferAndCreateAnswer(inviteToken);
+      replyPeerName = answerSignal.peerName || 'the other device';
+      setStatus(`Almost done! Show or send this reply back to ${replyPeerName}.`, 'ok');
+      renderReplyView();
+    } catch (err) {
+      setStatus(err.message || 'That invite link is invalid or expired.', 'warn');
+      view = 'join';
+      renderJoinView();
+    }
+  }
+
+  async function startInviteFlow() {
+    stopCamera();
+    view = 'invite';
+    setStatus('', 'info');
+    renderInviteView();
+    if (offerSignal) return;
+    try {
+      setStatus('Creating a private local invite…', 'info');
+      offerSignal = await transport.createOfferInvite();
+      setStatus('Ready! Scan this on the other device, then paste or scan its reply below.', 'ok');
+      if (view === 'invite') renderInviteView();
+    } catch (err) {
+      setStatus(err.message || 'Could not create invite.', 'warn');
+    }
+  }
+
+  function renderHomeView() {
+    clearEl(contentEl);
+    const peers = transport.getDiscoveredPeers();
+
+    // Nearby same-device tabs (automatic zero-click discovery)
+    const nearbySection = el('div', { class: 'connect-section' },
+      el('div', { class: 'row-between' },
+        el('span', { class: 'section-label' }, 'Open on this device'),
+        peers.length === 0 ? el('button', {
+          class: 'btn btn-ghost btn-sm',
+          onClick: () => window.open(window.location.href.split('#')[0], '_blank', 'noopener'),
+        }, icon('plus', 13), 'Open tab') : null
       )
     );
-    tabContent.appendChild(
-      el('div', { class: 'row-inline' },
+
+    if (peers.length > 0) {
+      const list = el('div', { class: 'peer-list' });
+      for (const p of peers) {
+        const isCurrent = transport.isOpen && transport.mode === 'broadcast' && transport.remotePeerId === p.id;
+        list.appendChild(
+          el('div', { class: 'peer-item' },
+            el('div', { class: 'row-inline', style: { minWidth: 0, flexWrap: 'nowrap' } },
+              el('div', {
+                class: 'device-avatar sm',
+                style: { background: deviceColor(p.id) },
+              }, deviceInitials(p.name)),
+              el('span', { class: 'peer-item-name' }, p.name)
+            ),
+            isCurrent
+              ? el('span', { class: 'badge ok' }, 'Connected')
+              : el('button', {
+                  class: 'btn btn-primary btn-sm',
+                  onClick: () => {
+                    try {
+                      transport.connectBroadcastPeer(p.id, p.name);
+                      setStatus(`Linking with ${p.name}…`, 'info');
+                    } catch (err) {
+                      setStatus(err.message, 'warn');
+                    }
+                  },
+                }, 'Connect')
+          )
+        );
+      }
+      nearbySection.appendChild(list);
+    } else {
+      nearbySection.appendChild(
+        el('p', { class: 'hint', style: { margin: 0 } }, 'Other Fero tabs on this device show up here automatically.')
+      );
+    }
+    contentEl.appendChild(nearbySection);
+
+    // Primary 2-button cross-device flow
+    const pairSection = el('div', { class: 'connect-section' },
+      el('span', { class: 'section-label' }, 'Connect another phone or computer'),
+      el('div', { class: 'connect-choice-grid' },
         el('button', {
-          class: 'btn btn-primary',
+          type: 'button',
+          class: 'connect-choice primary',
+          onClick: () => startInviteFlow(),
+        },
+          el('div', { class: 'choice-icon' }, icon('qr', 22)),
+          el('strong', null, 'Invite a device'),
+          el('span', null, 'Show a QR code or link')
+        ),
+        el('button', {
+          type: 'button',
+          class: 'connect-choice',
+          onClick: () => { view = 'join'; setStatus('', 'info'); renderJoinView(); },
+        },
+          el('div', { class: 'choice-icon' }, icon('camera', 22)),
+          el('strong', null, 'Join a device'),
+          el('span', null, 'Scan QR or paste a link')
+        )
+      ),
+      el('p', { class: 'hint', style: { margin: '2px 0 0', textAlign: 'center' } },
+        'Works offline on the same Wi-Fi or hotspot. Browsers cannot auto-scan Wi-Fi devices without a server.'
+      )
+    );
+    contentEl.appendChild(pairSection);
+
+    // Quiet offline zip fallback
+    contentEl.appendChild(
+      el('div', { class: 'connect-alt-row' },
+        el('button', {
+          type: 'button',
+          class: 'btn btn-ghost btn-sm',
           onClick: async () => {
             try {
               const info = await onExportVaultZip();
-              if (info) setStatus(`Exported ${info.count} files (${formatBytes(info.bytes)}) to .zip`, 'ok');
+              if (info) setStatus(`Saved ${info.count} files (${formatBytes(info.bytes)}) as a .zip archive.`, 'ok');
             } catch (err) {
-              setStatus(err.message || 'Export failed', 'warn');
+              setStatus(err.message || 'ZIP export failed.', 'warn');
             }
           },
-        }, icon('download', 15), 'Export Vault as .zip')
+        }, icon('archive', 13), 'No pairing? Export Vault as .zip')
       )
     );
   }
 
-  function renderTab() {
-    if (activeTab === 'same') renderSameTab();
-    else if (activeTab === 'direct') renderDirectTab();
-    else renderPackageTab();
+  function renderInviteView() {
+    clearEl(contentEl);
+    const qrBox = el('div', { class: 'qr-box qr-box-lg' });
+    renderQrInto(qrBox, offerSignal?.token || '', 'Creating invite QR…');
+
+    const camBox = el('div', { class: 'camera-scan-box hidden' });
+    const replyIn = el('input', {
+      type: 'text',
+      class: 'input mono',
+      style: { fontSize: 'var(--text-xs)' },
+      placeholder: 'Paste their reply code here…',
+    });
+
+    const applyReply = async (val) => {
+      const clean = String(val || '').trim();
+      if (!clean) return;
+      try {
+        setStatus('Connecting…', 'info');
+        await transport.applyAnswer(clean);
+      } catch (err) {
+        setStatus(err.message || 'Could not read that reply.', 'warn');
+      }
+    };
+
+    replyIn.addEventListener('paste', () => {
+      setTimeout(() => { if (replyIn.value.trim()) applyReply(replyIn.value); }, 30);
+    });
+
+    contentEl.appendChild(
+      el('div', { class: 'row-between' },
+        el('button', {
+          class: 'btn btn-ghost btn-sm',
+          onClick: () => { stopCamera(); view = 'home'; setStatus('', 'info'); renderHomeView(); },
+        }, icon('pull', 13), 'Back'),
+        el('span', { class: 'badge accent' }, 'Step 1 of 2 · Show invite')
+      )
+    );
+
+    contentEl.appendChild(
+      el('div', { class: 'qr-center-stack' },
+        qrBox,
+        el('div', { class: 'row-inline', style: { justifyContent: 'center' } },
+          el('button', {
+            class: 'btn btn-primary btn-sm',
+            disabled: !offerSignal,
+            onClick: async () => {
+              if (!offerSignal) return;
+              await copyText(buildJoinUrl(offerSignal.token));
+              onToast('Invite link copied', 'ok');
+            },
+          }, icon('link', 13), 'Copy link'),
+          el('button', {
+            class: 'btn btn-secondary btn-sm',
+            disabled: !offerSignal,
+            onClick: async () => {
+              if (!offerSignal) return;
+              await copyText(offerSignal.token);
+              onToast('Invite code copied', 'ok');
+            },
+          }, icon('copy', 13), 'Copy code'),
+          navigator.share ? el('button', {
+            class: 'btn btn-secondary btn-sm',
+            disabled: !offerSignal,
+            onClick: () => {
+              if (!offerSignal) return;
+              navigator.share({ title: `Join ${settings.deviceName} on Fero`, url: buildJoinUrl(offerSignal.token) }).catch(() => {});
+            },
+          }, icon('share', 13), 'Share') : null,
+          el('button', {
+            class: 'btn btn-ghost btn-sm',
+            disabled: !offerSignal,
+            onClick: () => {
+              if (!offerSignal) return;
+              const blob = new Blob([JSON.stringify({ app: 'Fero', type: 'offer', token: offerSignal.token })], { type: 'application/json' });
+              downloadBlob(blob, 'invite.fero');
+            },
+          }, '.fero')
+        )
+      )
+    );
+
+    contentEl.appendChild(
+      el('div', { class: 'step-card' },
+        el('div', { class: 'step-heading' },
+          el('span', { class: 'step-num' }, '2'),
+          'Finish by scanning or pasting their reply'
+        ),
+        camBox,
+        el('div', { class: 'row-inline', style: { flexWrap: 'nowrap' } },
+          replyIn,
+          el('button', {
+            class: 'btn btn-primary btn-sm',
+            onClick: () => applyReply(replyIn.value),
+          }, 'Connect')
+        ),
+        el('div', { class: 'row-inline' },
+          el('button', {
+            class: 'btn btn-secondary btn-sm',
+            onClick: () => startCamera(camBox, (val) => { replyIn.value = val; applyReply(val); }),
+          }, icon('camera', 13), 'Scan reply QR'),
+          el('button', {
+            class: 'btn btn-ghost btn-sm',
+            onClick: () => pickSignalFile((txt) => { replyIn.value = txt; applyReply(txt); }),
+          }, 'Open .fero file')
+        )
+      )
+    );
+  }
+
+  function renderJoinView() {
+    clearEl(contentEl);
+    const camBox = el('div', { class: 'camera-scan-box hidden' });
+    const pasteBox = el('textarea', {
+      class: 'textarea',
+      placeholder: 'Paste the invite link or code from the other device…',
+    });
+
+    pasteBox.addEventListener('paste', () => {
+      setTimeout(() => { if (pasteBox.value.trim()) handleSmartPaste(pasteBox.value); }, 30);
+    });
+
+    contentEl.appendChild(
+      el('div', { class: 'row-between' },
+        el('button', {
+          class: 'btn btn-ghost btn-sm',
+          onClick: () => { stopCamera(); view = 'home'; setStatus('', 'info'); renderHomeView(); },
+        }, icon('pull', 13), 'Back'),
+        el('span', { class: 'badge accent' }, 'Join a device')
+      )
+    );
+
+    contentEl.appendChild(
+      el('div', { class: 'step-card' },
+        camBox,
+        el('div', { class: 'row-inline' },
+          el('button', {
+            class: 'btn btn-primary',
+            onClick: () => startCamera(camBox, (val) => handleSmartPaste(val)),
+          }, icon('camera', 15), 'Scan QR code'),
+          el('button', {
+            class: 'btn btn-secondary',
+            onClick: () => pickSignalFile((txt) => handleSmartPaste(txt)),
+          }, 'Open .fero file')
+        ),
+        pasteBox,
+        el('div', { class: 'row-inline', style: { justifyContent: 'flex-end' } },
+          el('button', {
+            class: 'btn btn-primary btn-sm',
+            onClick: () => handleSmartPaste(pasteBox.value),
+          }, 'Continue')
+        )
+      )
+    );
+  }
+
+  function renderReplyView() {
+    clearEl(contentEl);
+    const qrBox = el('div', { class: 'qr-box qr-box-lg' });
+    renderQrInto(qrBox, answerSignal?.token || '', 'Generating reply QR…');
+
+    contentEl.appendChild(
+      el('div', { class: 'row-between' },
+        el('button', {
+          class: 'btn btn-ghost btn-sm',
+          onClick: () => { view = 'home'; setStatus('', 'info'); renderHomeView(); },
+        }, icon('pull', 13), 'Start over'),
+        el('span', { class: 'badge ok' }, 'Step 2 of 2 · Send reply back')
+      )
+    );
+
+    contentEl.appendChild(
+      el('div', { class: 'qr-center-stack' },
+        el('p', { class: 'hint', style: { margin: 0, textAlign: 'center', fontSize: 'var(--text-sm)' } },
+          `Show this QR or send the reply code back to ${replyPeerName || 'the host device'} to finish connecting.`
+        ),
+        qrBox,
+        el('div', { class: 'row-inline', style: { justifyContent: 'center' } },
+          el('button', {
+            class: 'btn btn-primary btn-sm',
+            disabled: !answerSignal,
+            onClick: async () => {
+              if (!answerSignal) return;
+              await copyText(answerSignal.token);
+              onToast('Reply code copied', 'ok');
+            },
+          }, icon('copy', 13), 'Copy reply'),
+          navigator.share ? el('button', {
+            class: 'btn btn-secondary btn-sm',
+            disabled: !answerSignal,
+            onClick: () => {
+              if (!answerSignal) return;
+              navigator.share({ title: `${settings.deviceName} Fero Reply`, text: answerSignal.token }).catch(() => {});
+            },
+          }, icon('share', 13), 'Share') : null,
+          el('button', {
+            class: 'btn btn-ghost btn-sm',
+            disabled: !answerSignal,
+            onClick: () => {
+              if (!answerSignal) return;
+              const blob = new Blob([JSON.stringify({ app: 'Fero', type: 'answer', token: answerSignal.token })], { type: 'application/json' });
+              downloadBlob(blob, 'reply.fero');
+            },
+          }, '.fero')
+        )
+      )
+    );
   }
 
   const unsubDisc = transport.on('discovery', () => {
-    if (activeTab === 'same') renderSameTab();
+    if (view === 'home') renderHomeView();
   });
 
   const unsubState = transport.on('state', (ev) => {
     if (ev.state === 'connected') {
-      setStatus(`Connected to "${ev.peerName || 'Peer'}" via ${ev.mode === 'broadcast' ? 'Same-Device Tab Link' : 'Direct WebRTC P2P'}!`, 'ok');
-      setTimeout(() => { if (document.body.contains(backdrop)) close(); }, 750);
+      setStatus(`Connected to ${ev.peerName || 'peer'}!`, 'ok');
+      setTimeout(() => { if (document.body.contains(backdrop)) close(); }, 650);
     } else if (ev.state === 'error' && ev.error) {
-      setStatus(ev.error, 'warn');
+      setStatus('Could not reach that device. Make sure both devices are on the same Wi-Fi network.', 'warn');
     }
   });
 
@@ -494,15 +522,15 @@ export function openConnectModal({
     class: 'modal-backdrop',
     onClick: (ev) => { if (ev.target === backdrop) close(); },
   },
-    el('div', { class: 'modal-dialog wide', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Connect a device' },
+    el('div', { class: 'modal-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Connect a device' },
       el('div', { class: 'modal-header' },
-        el('h2', { class: 'modal-title' }, 'Connect & Share'),
+        el('h2', { class: 'modal-title' }, 'Connect'),
         el('button', { class: 'btn-icon', 'aria-label': 'Close connect dialog', onClick: close }, icon('x', 18))
       ),
       el('div', { class: 'modal-body' },
-        el('div', { class: 'segmented' }, segSame, segDirect, segPkg),
+        identityRow,
         statusLine,
-        tabContent
+        contentEl
       ),
       el('div', { class: 'modal-footer' },
         transport.isOpen ? el('button', {
@@ -516,5 +544,10 @@ export function openConnectModal({
   );
 
   document.body.appendChild(backdrop);
-  switchTab(activeTab);
+
+  if (prefillOffer) {
+    acceptInviteAndShowReply(prefillOffer);
+  } else {
+    renderHomeView();
+  }
 }

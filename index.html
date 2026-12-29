@@ -47,10 +47,6 @@
           <span class="header-label-hide-sm">Transfers</span>
           <span class="badge-count hidden" id="transfer-badge">0</span>
         </button>
-        <button type="button" class="header-btn hide-xs" id="btn-devtools" title="Toggle Developer Mode (Ctrl+Shift+D)" aria-pressed="false">
-          <span id="ico-devtools"></span>
-          <span class="header-label-hide-sm">Dev</span>
-        </button>
         <button type="button" class="header-btn icon-only" id="btn-theme" title="Toggle light/dark theme" aria-label="Toggle theme"></button>
         <button type="button" class="header-btn icon-only" id="btn-settings" title="Settings &amp; sharing permissions" aria-label="Settings"></button>
       </div>
@@ -153,13 +149,13 @@
           <div class="pane-body" id="remote-body"></div>
           <div class="pane-footer">
             <span id="remote-footer-left">Not connected</span>
-            <span id="remote-footer-right">Direct P2P</span>
+            <span id="remote-footer-right">Offline / LAN</span>
           </div>
           <div class="pane-drop-overlay" id="remote-drop-overlay">Drop to send directly to peer</div>
         </section>
       </div>
 
-      <!-- Developer Mode Dock (Hidden by default) -->
+      <!-- Developer Mode Dock (Hidden unless unlocked in Settings -> About) -->
       <aside class="devtools-dock hidden" id="devtools-dock" aria-label="Developer Mode console"></aside>
     </main>
 
@@ -178,9 +174,9 @@
         <span>Transfers</span>
         <span class="badge-count mobile-nav-badge hidden" id="mob-transfer-badge">0</span>
       </button>
-      <button type="button" class="mobile-nav-btn" id="mnav-dev">
-        <span id="mico-dev"></span>
-        <span>Dev</span>
+      <button type="button" class="mobile-nav-btn" id="mnav-settings">
+        <span id="mico-settings"></span>
+        <span>Settings</span>
       </button>
     </nav>
   </div>

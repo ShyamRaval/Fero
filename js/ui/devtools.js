@@ -6,7 +6,7 @@ import { logger } from '../logger.js';
 import { icon } from './icons.js';
 
 export class DevToolsPanel {
-  constructor(mountEl, { transport, protocol, vault, getSettings, updateTuning, onClose, onVaultChanged, onToast }) {
+  constructor(mountEl, { transport, protocol, vault, getSettings, updateTuning, onClose, onLock, onVaultChanged, onToast }) {
     this.mountEl = mountEl;
     this.transport = transport;
     this.protocol = protocol;
@@ -14,6 +14,7 @@ export class DevToolsPanel {
     this.getSettings = getSettings;
     this.updateTuning = updateTuning;
     this.onClose = onClose;
+    this.onLock = onLock;
     this.onVaultChanged = onVaultChanged;
     this.onToast = onToast;
 
@@ -78,6 +79,11 @@ export class DevToolsPanel {
           title: 'Export sanitized diagnostics JSON',
           onClick: () => this._exportDiagnostics(),
         }, icon('download', 13), 'Report'),
+        this.onLock ? el('button', {
+          class: 'btn btn-ghost btn-sm',
+          title: 'Lock and hide Developer Mode (restores Offline/LAN-only)',
+          onClick: () => this.onLock(),
+        }, 'Hide') : null,
         el('button', {
           class: 'btn-icon',
           'aria-label': 'Close Developer Mode',
@@ -431,6 +437,24 @@ export class DevToolsPanel {
       placeholder: 'stun:stun.l.google.com:19302',
     });
 
+    const internetRow = el('div', { class: 'switch-row', style: { padding: '6px 10px', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)', background: 'var(--bg-inset)' } },
+      el('div', { class: 'switch-info' },
+        el('span', { class: 'switch-title', style: { fontSize: 'var(--text-xs)' } }, 'Allow internet / cross-network pairing (STUN)'),
+        el('span', { class: 'switch-desc' }, 'Off by default (strictly offline / local LAN only). Enable only when pairing across different networks.')
+      ),
+      el('label', { class: 'switch' },
+        el('input', {
+          type: 'checkbox',
+          checked: Boolean(s.usePublicStun),
+          onChange: (e) => {
+            this.updateTuning({ usePublicStun: e.target.checked });
+            this.onToast(e.target.checked ? 'Internet STUN enabled (Developer Mode)' : 'Offline / LAN only restored', 'info');
+          },
+        }),
+        el('span', { class: 'switch-track' })
+      )
+    );
+
     const benchOut = el('span', { class: 'badge' }, 'Idle');
     const runBench = async (mb) => {
       try {
@@ -445,12 +469,13 @@ export class DevToolsPanel {
       }
     };
 
+    this.bodyEl.appendChild(internetRow);
     this.bodyEl.appendChild(grid);
     this.bodyEl.appendChild(toggles);
     this.bodyEl.appendChild(
       el('div', { class: 'field' },
         el('div', { class: 'row-between' },
-          el('label', null, 'STUN Servers (one per line, used only when cross-network STUN toggle is enabled)'),
+          el('label', null, 'STUN Servers (one per line, used only when toggle above is ON)'),
           el('button', {
             class: 'btn btn-secondary btn-sm',
             onClick: () => {

@@ -54,16 +54,10 @@
   },
   "shortcuts": [
     {
-      "name": "Pair a Device",
+      "name": "Connect a Device",
       "short_name": "Connect",
-      "description": "Open peer pairing modal",
+      "description": "Open device pairing screen",
       "url": "./#connect"
-    },
-    {
-      "name": "Developer Mode",
-      "short_name": "Dev Mode",
-      "description": "Launch with Developer Mode panel open",
-      "url": "./#dev"
     }
   ]
 }

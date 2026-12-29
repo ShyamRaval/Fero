@@ -1,5 +1,5 @@
 /* Fero Service Worker — Offline-First App Shell + Share Target */
-const SW_VERSION = '1.0.0';
+const SW_VERSION = '1.1.0';
 const CACHE_NAME = `fero-shell-v${SW_VERSION}`;
 
 const APP_SHELL = [
@@ -16,6 +16,7 @@ const APP_SHELL = [
   './css/devtools.css',
   './js/main.js',
   './js/utils.js',
+  './js/names.js',
   './js/logger.js',
   './js/storage.js',
   './js/zip.js',
