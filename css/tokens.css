@@ -1,0 +1,228 @@
+/* Fero Design System Tokens */
+:root {
+  color-scheme: light;
+  /* Palette — Daylight precision instrument */
+  --bg-canvas: #f3f5f8;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #ebeff4;
+  --bg-hover: #e4e9f0;
+  --bg-active: #dae2ec;
+  --bg-inset: #f0f2f6;
+
+  --text-primary: #141921;
+  --text-secondary: #4a5565;
+  --text-muted: #667285;
+  --text-inverse: #ffffff;
+
+  --border: #dfe4ec;
+  --border-subtle: #eaedf3;
+  --border-strong: #c6cfdc;
+
+  /* Harbor Teal — refined, hardware-inspired accent (AA >= 5.8:1 on white) */
+  --accent: #0b6b74;
+  --accent-hover: #08555c;
+  --accent-active: #06444a;
+  --accent-soft: #e5f3f4;
+  --accent-soft-hover: #d3eaec;
+  --accent-ink: #ffffff;
+  --accent-text: #085a62;
+
+  /* Semantic states */
+  --ok: #157347;
+  --ok-soft: #e6f4ec;
+  --warn: #945800;
+  --warn-soft: #fdf3df;
+  --danger: #b42318;
+  --danger-hover: #912018;
+  --danger-soft: #fceae8;
+  --info: #1d5fa7;
+  --info-soft: #e7f0fb;
+
+  /* Shadows — crisp ambient depth, no glows */
+  --shadow-xs: 0 1px 2px rgba(16, 24, 40, 0.04);
+  --shadow-sm: 0 2px 6px rgba(16, 24, 40, 0.06), 0 1px 2px rgba(16, 24, 40, 0.04);
+  --shadow-md: 0 10px 28px rgba(16, 24, 40, 0.1), 0 2px 6px rgba(16, 24, 40, 0.05);
+  --shadow-lg: 0 24px 60px rgba(16, 24, 40, 0.16), 0 4px 14px rgba(16, 24, 40, 0.06);
+
+  /* Typography — 100% offline-safe crisp system stacks */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "Segoe UI Mono", Menlo, Monaco, Consolas, monospace;
+
+  --text-xs: 0.72rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.875rem;
+  --text-md: 0.9375rem;
+  --text-lg: 1.0625rem;
+  --text-xl: 1.25rem;
+
+  /* Spacing & Sizing */
+  --header-h: 54px;
+  --mobile-nav-h: 58px;
+  --pane-bar-h: 46px;
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-pill: 999px;
+
+  /* Safe areas for notched devices */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 120ms;
+  --dur-base: 200ms;
+
+  /* Layering */
+  --z-header: 20;
+  --z-drawer: 40;
+  --z-devtools: 35;
+  --z-modal: 60;
+  --z-toast: 90;
+  --z-drop: 50;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #101317;
+  --bg-surface: #171b21;
+  --bg-elevated: #1d222a;
+  --bg-subtle: #20252e;
+  --bg-hover: #272d38;
+  --bg-active: #303744;
+  --bg-inset: #13161c;
+
+  --text-primary: #eef1f6;
+  --text-secondary: #aab3c2;
+  --text-muted: #7f8a9c;
+  --text-inverse: #0c1417;
+
+  --border: #272d38;
+  --border-subtle: #1f242e;
+  --border-strong: #394151;
+
+  --accent: #38b5c2;
+  --accent-hover: #4ec6d2;
+  --accent-active: #2a9ba6;
+  --accent-soft: rgba(56, 181, 194, 0.14);
+  --accent-soft-hover: rgba(56, 181, 194, 0.22);
+  --accent-ink: #062124;
+  --accent-text: #56cbd6;
+
+  --ok: #3fb977;
+  --ok-soft: rgba(63, 185, 119, 0.15);
+  --warn: #e5a93c;
+  --warn-soft: rgba(229, 169, 60, 0.14);
+  --danger: #f06a5f;
+  --danger-hover: #f58177;
+  --danger-soft: rgba(240, 106, 95, 0.15);
+  --info: #62a3eb;
+  --info-soft: rgba(98, 163, 235, 0.15);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.44);
+  --shadow-lg: 0 28px 64px rgba(0, 0, 0, 0.56);
+}
+
+/* Base Reset */
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+button, input, select, textarea {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+a {
+  color: var(--accent-text);
+  text-decoration: none;
+}
+
+code, pre, .mono {
+  font-family: var(--font-mono);
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* Subtle custom scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}

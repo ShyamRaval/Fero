@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Fero — Serverless File Explorer &amp; P2P Share</title>
+  <meta name="description" content="Explore, preview, and share files directly between any devices with no backend. Offline-capable Progressive Web App with WebRTC P2P transfer, local Vault, and Developer Mode.">
+  <meta name="theme-color" content="#0b6b74" id="meta-theme-color">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Fero">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./css/tokens.css">
+  <link rel="stylesheet" href="./css/app.css">
+  <link rel="stylesheet" href="./css/components.css">
+  <link rel="stylesheet" href="./css/devtools.css">
+</head>
+<body>
+  <div class="app-shell" id="app">
+    <!-- Top Header -->
+    <header class="app-header">
+      <div class="brand-group">
+        <img src="./icons/icon.svg" alt="Fero logo" class="brand-mark" width="30" height="30">
+        <h1 class="brand-name">Fero</h1>
+        <span class="offline-chip hidden" id="offline-chip" title="Working offline from cache">Offline</span>
+      </div>
+
+      <button type="button" class="header-status-btn" id="btn-status-pill" aria-label="Peer connection status">
+        <span class="status-dot" id="status-dot"></span>
+        <span id="status-text">Not paired</span>
+      </button>
+
+      <div class="header-actions">
+        <button type="button" class="header-btn hidden" id="btn-install" title="Install Fero app">
+          <span id="ico-install"></span>
+          <span class="header-label-hide-sm">Install</span>
+        </button>
+        <button type="button" class="header-btn hide-xs" id="btn-connect" title="Connect to another device">
+          <span id="ico-connect"></span>
+          <span class="header-label-hide-sm">Connect</span>
+        </button>
+        <button type="button" class="header-btn hide-xs" id="btn-transfers" title="Transfers queue">
+          <span id="ico-transfers"></span>
+          <span class="header-label-hide-sm">Transfers</span>
+          <span class="badge-count hidden" id="transfer-badge">0</span>
+        </button>
+        <button type="button" class="header-btn hide-xs" id="btn-devtools" title="Toggle Developer Mode (Ctrl+Shift+D)" aria-pressed="false">
+          <span id="ico-devtools"></span>
+          <span class="header-label-hide-sm">Dev</span>
+        </button>
+        <button type="button" class="header-btn icon-only" id="btn-theme" title="Toggle light/dark theme" aria-label="Toggle theme"></button>
+        <button type="button" class="header-btn icon-only" id="btn-settings" title="Settings &amp; sharing permissions" aria-label="Settings"></button>
+      </div>
+    </header>
+
+    <!-- Service Worker Update Banner -->
+    <div class="update-banner hidden" id="update-banner" role="status">
+      <span>A new version of Fero is ready.</span>
+      <button type="button" class="btn btn-primary btn-sm" id="btn-sw-reload">Reload</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-sw-dismiss">Later</button>
+    </div>
+
+    <!-- Mobile Pane Switcher -->
+    <div class="mobile-pane-switch">
+      <div class="segmented" role="tablist" aria-label="Choose device pane">
+        <button type="button" class="active" id="mob-tab-local" role="tab" aria-selected="true">This Device</button>
+        <button type="button" id="mob-tab-remote" role="tab" aria-selected="false">Remote Peer</button>
+      </div>
+    </div>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace-area">
+      <div class="panes-container" id="panes-container" data-mobile-pane="local">
+        <!-- Left Pane: This Device -->
+        <section class="pane" id="pane-local" aria-label="Files on this device">
+          <div class="pane-header">
+            <div class="pane-title-group">
+              <span class="pane-label">This Device</span>
+              <div class="source-tabs" role="tablist" aria-label="Local storage source">
+                <button type="button" class="source-tab active" id="src-tab-vault" role="tab" aria-selected="true">Vault</button>
+                <button type="button" class="source-tab" id="src-tab-folder" role="tab" aria-selected="false">Folder</button>
+              </div>
+            </div>
+            <div class="pane-header-actions" id="local-header-actions"></div>
+          </div>
+
+          <div class="pane-toolbar">
+            <nav class="breadcrumbs" id="local-breadcrumbs" aria-label="Local path"></nav>
+            <div class="toolbar-controls">
+              <div class="pane-search-wrap">
+                <span id="ico-local-search"></span>
+                <input type="search" class="pane-search" id="local-search" placeholder="Filter…" aria-label="Filter local files">
+              </div>
+              <select class="sort-select" id="local-sort" aria-label="Sort local files">
+                <option value="name:asc">Name</option>
+                <option value="size:desc">Size ↓</option>
+                <option value="date:desc">Newest</option>
+                <option value="type:asc">Type</option>
+              </select>
+              <div class="view-toggle" role="group" aria-label="Local view mode">
+                <button type="button" class="active" id="local-view-list" title="List view" aria-label="List view"></button>
+                <button type="button" id="local-view-grid" title="Grid view" aria-label="Grid view"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="selection-bar hidden" id="local-sel-bar"></div>
+          <div class="pane-body" id="local-body"></div>
+          <div class="pane-footer">
+            <span id="local-footer-left">0 items</span>
+            <span id="local-footer-right">IndexedDB Vault</span>
+          </div>
+          <div class="pane-drop-overlay" id="local-drop-overlay">Drop files or folders to add to Vault</div>
+        </section>
+
+        <!-- Vertical Splitter -->
+        <div class="pane-splitter" id="pane-splitter" role="separator" aria-orientation="vertical" aria-label="Resize panes"></div>
+
+        <!-- Right Pane: Remote Peer -->
+        <section class="pane" id="pane-remote" aria-label="Files on remote peer">
+          <div class="pane-header">
+            <div class="pane-title-group">
+              <span class="pane-label" id="remote-pane-title">Remote Peer</span>
+              <span class="perm-tag hidden" id="remote-perm-tag"></span>
+            </div>
+            <div class="pane-header-actions" id="remote-header-actions"></div>
+          </div>
+
+          <div class="pane-toolbar hidden" id="remote-toolbar">
+            <nav class="breadcrumbs" id="remote-breadcrumbs" aria-label="Remote path"></nav>
+            <div class="toolbar-controls">
+              <div class="pane-search-wrap">
+                <span id="ico-remote-search"></span>
+                <input type="search" class="pane-search" id="remote-search" placeholder="Filter…" aria-label="Filter remote files">
+              </div>
+              <select class="sort-select" id="remote-sort" aria-label="Sort remote files">
+                <option value="name:asc">Name</option>
+                <option value="size:desc">Size ↓</option>
+                <option value="date:desc">Newest</option>
+                <option value="type:asc">Type</option>
+              </select>
+              <div class="view-toggle" role="group" aria-label="Remote view mode">
+                <button type="button" class="active" id="remote-view-list" title="List view" aria-label="List view"></button>
+                <button type="button" id="remote-view-grid" title="Grid view" aria-label="Grid view"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="selection-bar hidden" id="remote-sel-bar"></div>
+          <div class="pane-body" id="remote-body"></div>
+          <div class="pane-footer">
+            <span id="remote-footer-left">Not connected</span>
+            <span id="remote-footer-right">Direct P2P</span>
+          </div>
+          <div class="pane-drop-overlay" id="remote-drop-overlay">Drop to send directly to peer</div>
+        </section>
+      </div>
+
+      <!-- Developer Mode Dock (Hidden by default) -->
+      <aside class="devtools-dock hidden" id="devtools-dock" aria-label="Developer Mode console"></aside>
+    </main>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="mobile-nav" aria-label="Main navigation">
+      <button type="button" class="mobile-nav-btn active" id="mnav-files">
+        <span id="mico-files"></span>
+        <span>Files</span>
+      </button>
+      <button type="button" class="mobile-nav-btn" id="mnav-connect">
+        <span id="mico-connect"></span>
+        <span>Connect</span>
+      </button>
+      <button type="button" class="mobile-nav-btn" id="mnav-transfers">
+        <span id="mico-transfers"></span>
+        <span>Transfers</span>
+        <span class="badge-count mobile-nav-badge hidden" id="mob-transfer-badge">0</span>
+      </button>
+      <button type="button" class="mobile-nav-btn" id="mnav-dev">
+        <span id="mico-dev"></span>
+        <span>Dev</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Hidden File Inputs (Universal Cross-Device Fallback) -->
+  <input type="file" id="hidden-file-input" class="hidden" multiple>
+  <input type="file" id="hidden-dir-input" class="hidden" webkitdirectory directory multiple>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>
