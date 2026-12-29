@@ -127,7 +127,10 @@ jobs:
           npm install --no-save @tauri-apps/cli@^2
           npx tauri android init --ci
           python3 - <<'PY'
+          import re
+          import xml.etree.ElementTree as ET
           from pathlib import Path
+
           manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           txt = manifest.read_text(encoding="utf-8")
           perms = [
@@ -138,14 +141,24 @@ jobs:
           ]
           inject = "".join(
               f'    <uses-permission android:name="{p}" />\n'
-              for p in perms if p not in txt
+              for p in perms if f'android:name="{p}"' not in txt
           )
           if inject:
-              txt = txt.replace("<application", inject + "    <application", 1)
-          if 'android:usesCleartextTraffic="true"' not in txt:
-              txt = txt.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+              txt, n = re.subn(r'(\n\s*<application\b)', "\n" + inject.rstrip("\n") + r'\1', txt, count=1)
+              if n == 0:
+                  raise SystemExit("Could not find <application> tag to insert permissions")
+
+          if re.search(r'android:usesCleartextTraffic="[^"]*"', txt):
+              txt = re.sub(r'android:usesCleartextTraffic="[^"]*"', 'android:usesCleartextTraffic="true"', txt, count=1)
+          else:
+              txt, n = re.subn(r'(<application\b)', r'\1 android:usesCleartextTraffic="true"', txt, count=1)
+              if n == 0:
+                  raise SystemExit("Could not find <application> tag to set usesCleartextTraffic")
+
+          # Validate well-formed XML before invoking Gradle
+          ET.fromstring(txt)
           manifest.write_text(txt, encoding="utf-8")
-          print("Patched AndroidManifest.xml with LAN cleartext & Wi-Fi permissions.")
+          print("Patched and validated AndroidManifest.xml:\n" + txt)
           PY
 
       - name: Build Android APK
