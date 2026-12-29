@@ -15,13 +15,18 @@ on:
         type: boolean
         required: false
         default: false
+      latest_only:
+        description: 'Publish latest.json metadata only'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build-desktop:
-    if: ${{ inputs.android_only != true }}
+    if: ${{ inputs.android_only != true && inputs.latest_only != true }}
     strategy:
       fail-fast: false
       matrix:
@@ -77,6 +82,7 @@ jobs:
           args: ${{ matrix.args }}
 
   build-android:
+    if: ${{ inputs.latest_only != true }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -179,21 +185,23 @@ jobs:
 
   publish-latest-json:
     needs: [build-desktop, build-android]
-    if: always() && (needs.build-desktop.result == 'success' || needs.build-android.result == 'success')
+    if: always() && (inputs.latest_only == true || needs.build-desktop.result == 'success' || needs.build-android.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Publish latest.json release metadata (if not already uploaded by signed updater)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           python3 - <<'PY'
           import json, os, subprocess
           from datetime import datetime, timezone
 
+          repo = os.environ["REPO"]
           tag = os.environ["RELEASE_TAG"]
           raw = subprocess.check_output(
-              ["gh", "release", "view", tag, "--json", "assets,url"],
+              ["gh", "release", "view", tag, "-R", repo, "--json", "assets,url"],
               text=True,
           )
           data = json.loads(raw)
@@ -231,6 +239,6 @@ jobs:
           }
           with open("latest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
-          subprocess.check_call(["gh", "release", "upload", tag, "latest.json", "--clobber"])
+          subprocess.check_call(["gh", "release", "upload", tag, "-R", repo, "latest.json", "--clobber"])
           print("Published latest.json:", json.dumps(manifest, indent=2))
           PY
