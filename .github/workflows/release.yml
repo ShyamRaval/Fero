@@ -5,12 +5,23 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish assets to (e.g. v1.3.0)'
+        required: false
+        default: 'v1.3.0'
+      android_only:
+        description: 'Build & upload Android APK only'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build-desktop:
+    if: ${{ inputs.android_only != true }}
     strategy:
       fail-fast: false
       matrix:
@@ -58,8 +69,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'Fero ${{ github.ref_name }}'
+          tagName: ${{ inputs.release_tag || github.ref_name }}
+          releaseName: 'Fero ${{ inputs.release_tag || github.ref_name }}'
           releaseBody: 'Zero-cost native Fero builds (Windows, macOS, Linux, Android). Verify checksums or install updates automatically when signing keys are configured.'
           releaseDraft: false
           prerelease: false
@@ -104,6 +115,15 @@ jobs:
 
       - name: Install Tauri CLI & initialize Android project
         run: |
+          cat > package.json <<'EOF'
+          {
+            "name": "fero-build",
+            "private": true,
+            "scripts": {
+              "tauri": "tauri"
+            }
+          }
+          EOF
           npm install --no-save @tauri-apps/cli@^2
           npx tauri android init --ci
 
@@ -115,9 +135,10 @@ jobs:
       - name: Upload APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
           if [ -z "$APK" ]; then echo "No APK found"; exit 1; fi
-          cp "$APK" "Fero-${{ github.ref_name }}-android-arm64.apk"
-          gh release upload "${{ github.ref_name }}" "Fero-${{ github.ref_name }}-android-arm64.apk" --clobber || \
-          gh release create "${{ github.ref_name }}" "Fero-${{ github.ref_name }}-android-arm64.apk" --title "Fero ${{ github.ref_name }}" --notes "Android APK build"
+          cp "$APK" "Fero-${RELEASE_TAG}-android-arm64.apk"
+          gh release upload "${RELEASE_TAG}" "Fero-${RELEASE_TAG}-android-arm64.apk" --clobber || \
+          gh release create "${RELEASE_TAG}" "Fero-${RELEASE_TAG}-android-arm64.apk" --title "Fero ${RELEASE_TAG}" --notes "Android APK build"
