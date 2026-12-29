@@ -103,6 +103,12 @@ export class PeerProtocol {
       p.reject(new Error('Connection closed.'));
       this.pendingRpcs.delete(id);
     }
+    if (this._benchState) {
+      clearTimeout(this._benchState.timer);
+      this._benchState.reject?.(new Error('Connection closed.'));
+      this._benchState = null;
+    }
+    this._benchRecv = null;
     // Mark in-flight transfers paused/failed safely
     let changed = false;
     for (const t of this.transfers.values()) {
@@ -306,29 +312,29 @@ export class PeerProtocol {
 
       if (action === 'MKDIR') {
         if (!s.perms.upload) return replyErr('Peer shelf is read-only.');
+        if (adapter !== this.vault) return replyErr('Peer is sharing a local folder (switch peer to Vault to create folders).');
         const target = joinPath(params.parent || '/', sanitizeName(params.name));
         await this.vault.mkdir(target);
         this.onEvent('local-changed', target);
-        this.notifyLocalChanged(target);
         replyOk({ path: target });
         return;
       }
 
       if (action === 'DELETE') {
         if (!s.perms.delete) return replyErr('Peer has disabled remote deletion.');
+        if (adapter !== this.vault) return replyErr('Remote deletion is only allowed inside Vault.');
         const target = normalizePath(params.path || '/');
         await this.vault.delete(target);
         this.onEvent('local-changed', target);
-        this.notifyLocalChanged(target);
         replyOk({ deleted: target });
         return;
       }
 
       if (action === 'RENAME') {
         if (!s.perms.delete) return replyErr('Peer has disabled remote renaming.');
+        if (adapter !== this.vault) return replyErr('Remote rename is only allowed inside Vault.');
         const entry = await this.vault.rename(params.path, params.newName);
         this.onEvent('local-changed', entry.path);
-        this.notifyLocalChanged(entry.path);
         replyOk({ entry });
         return;
       }
@@ -769,9 +775,12 @@ export class PeerProtocol {
     if (rec) {
       rec.status = 'canceled';
       rec.speedBps = 0;
+      this._recvByHash.delete(rec.idHash);
+      if (rec._writeQueue) {
+        await rec._writeQueue.catch(() => {});
+      }
       if (rec._useChunkedVault) await this.vault.abortChunkedWrite(rec._vaultPath);
       rec._memParts = null;
-      this._recvByHash.delete(rec.idHash);
       this._emitTransfers(true);
     }
   }
@@ -833,10 +842,12 @@ export class PeerProtocol {
     for (let i = 1; i < frame.length; i++) frame[i] = i & 0xff;
 
     const promise = new Promise((resolve, reject) => {
-      const t = setTimeout(() => { this._benchState = null; reject(new Error('Benchmark timed out.')); }, 30000);
+      const timer = setTimeout(() => { this._benchState = null; reject(new Error('Benchmark timed out.')); }, 30000);
       this._benchState = {
         id,
-        resolve: (res) => { clearTimeout(t); resolve(res); },
+        timer,
+        reject,
+        resolve: (res) => { clearTimeout(timer); resolve(res); },
       };
     });
 

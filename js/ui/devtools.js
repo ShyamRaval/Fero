@@ -630,7 +630,7 @@ export class DevToolsPanel {
     const stats = await this.vault.getStats().catch(() => null);
     const report = {
       generatedAt: new Date().toISOString(),
-      app: 'Fero 1.0.0',
+      app: 'Fero 1.1.1',
       userAgent: navigator.userAgent,
       secureContext: window.isSecureContext,
       capabilities: {

@@ -445,6 +445,12 @@ export class IncrementalSha256 {
   }
 
   digestHex() {
+    // Snapshot state so calling digestHex() does not corrupt subsequent updates or repeat calls
+    const savedH = this.h.slice();
+    const savedBuf = this.buf.slice();
+    const savedBufLen = this.bufLen;
+    const savedLen = this.totalLen;
+
     const bitLen = this.totalLen * 8;
     const padLen = ((this.bufLen < 56) ? (56 - this.bufLen) : (120 - this.bufLen));
     const tail = new Uint8Array(padLen + 8);
@@ -455,15 +461,16 @@ export class IncrementalSha256 {
     view.setUint32(padLen, hi, false);
     view.setUint32(padLen + 4, lo, false);
 
-    // Save state without mutating for idempotent read
-    const savedLen = this.totalLen;
     this.update(tail);
-    this.totalLen = savedLen;
-
     let hex = '';
     for (let i = 0; i < 8; i++) {
       hex += this.h[i].toString(16).padStart(8, '0');
     }
+
+    this.h.set(savedH);
+    this.buf.set(savedBuf);
+    this.bufLen = savedBufLen;
+    this.totalLen = savedLen;
     return hex;
   }
 }

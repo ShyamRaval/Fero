@@ -17,7 +17,7 @@ import { DevToolsPanel } from './ui/devtools.js';
 import { generateDeviceName } from './names.js';
 
 const SETTINGS_KEY = 'fero-settings-v1';
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.1.1';
 const GENERIC_OLD_NAMES = new Set(['iPhone', 'iPad', 'Android Device', 'Mac', 'Windows PC', 'Linux PC', 'My Device']);
 
 function loadSettings() {

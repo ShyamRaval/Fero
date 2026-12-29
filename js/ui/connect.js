@@ -1,7 +1,7 @@
 /* Fero Simplified Connect Modal — Unique Identity, Auto-Tab Link, Ultra-Compact QR Invite/Reply */
 import { el, clearEl, copyText, downloadBlob, formatBytes } from '../utils.js';
 import { createQrSvgElement } from '../qr.js';
-import { buildJoinUrl } from '../codec.js';
+import { buildJoinUrl, decodeSignal } from '../codec.js';
 import { deviceColor, deviceInitials } from '../names.js';
 import { icon } from './icons.js';
 
@@ -147,7 +147,6 @@ export function openConnectModal({
     const val = String(rawText || '').trim();
     if (!val) return;
     try {
-      const { decodeSignal } = await import('../codec.js');
       const decoded = await decodeSignal(val);
       if (decoded.t === 'answer') {
         setStatus('Connecting…', 'info');

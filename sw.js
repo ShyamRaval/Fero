@@ -1,5 +1,5 @@
 /* Fero Service Worker — Offline-First App Shell + Share Target */
-const SW_VERSION = '1.1.0';
+const SW_VERSION = '1.1.1';
 const CACHE_NAME = `fero-shell-v${SW_VERSION}`;
 
 const APP_SHELL = [

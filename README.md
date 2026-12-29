@@ -24,13 +24,13 @@ Built with pure HTML, CSS, and vanilla ES Modules — zero runtime dependencies,
   - 17-byte binary chunk headers (zero base64 overhead), `bufferedAmount` backpressure control, pause/resume/cancel, and streaming incremental SHA-256 integrity verification (with a pure-JS fallback when `crypto.subtle` is unavailable on plain HTTP LAN).
   - Granular **Peer Permissions** (browse, upload, delete/rename — delete is off by default).
 - **Installable Offline-First PWA**
-  - Versioned Service Worker precache (`sw.js`, `fero-shell-v1.1.0`), `manifest.webmanifest`, standalone icons, OS Share Target handler (Android Chrome), offline indicator, and update reload prompt.
+  - Versioned Service Worker precache (`sw.js`, `fero-shell-v1.1.1`), `manifest.webmanifest`, standalone icons, OS Share Target handler (Android Chrome), offline indicator, and update reload prompt.
 
 ## Developer Mode
 
 Developer Mode is intentionally hidden out of reach for everyday users.
 
-- **To unlock:** Open **Settings → About Fero** and tap/click the version label (`v1.1.0`) **7 times**.
+- **To unlock:** Open **Settings → About Fero** and tap/click the version label (`v1.1.1`) **7 times**.
 - **Includes:**
   - **Logs:** Ring-buffer structured log stream (`info`, `proto`, `storage`, `warn`, `error`), search, auto-scroll, JSONL export.
   - **Transport & SDP:** Live `RTCPeerConnection.getStats()`, RTT, candidate pair, `bufferedAmount`, throughput sparkline canvas, manual `PING`, and raw vs compressed SDP inspector.
