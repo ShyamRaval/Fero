@@ -1,5 +1,6 @@
 /* Fero Unified P2P Transport — WebRTC DataChannel (Serverless) + BroadcastChannel (Same-Device) */
 import { encodeSignal, decodeSignal, parseCandidatesFromSdp } from './codec.js';
+import { LanHubClient } from './lan-radar.js';
 import { uid } from './utils.js';
 import { logger } from './logger.js';
 
@@ -10,9 +11,11 @@ export class PeerTransport {
     this.getConfig = getConfig; // () => ({ deviceId, deviceName, iceServers, compressSignal, highWaterMark })
     this.listeners = new Map();
 
-    // Presence discovery (same-device tabs)
+    // Presence discovery (same-device tabs + optional offline LAN Hub)
     this.discoveryBc = null;
     this.discoveredPeers = new Map(); // id -> { id, name, lastSeen }
+    this.lanHub = new LanHubClient();
+    this.lanPeers = []; // [{ id, name, isHost }]
     this._presenceTimer = null;
     this._pruneTimer = null;
 
@@ -80,34 +83,53 @@ export class PeerTransport {
     return 0;
   }
 
-  /* Same-Device Tab Discovery via BroadcastChannel */
+  /* Same-Device Tab Discovery (BroadcastChannel) + Optional Offline LAN Hub */
   startDiscovery() {
-    if (typeof BroadcastChannel === 'undefined' || this.discoveryBc) return;
-    try {
-      this.discoveryBc = new BroadcastChannel(DISCOVERY_CHANNEL);
-      this.discoveryBc.onmessage = (ev) => this._handleDiscoveryMsg(ev.data);
-      const announce = () => {
-        const cfg = this.getConfig();
-        try {
-          this.discoveryBc?.postMessage({ type: 'HELLO', id: cfg.deviceId, name: cfg.deviceName, ts: Date.now() });
-        } catch { /* noop */ }
-      };
-      announce();
-      this._presenceTimer = setInterval(announce, 2500);
-      this._pruneTimer = setInterval(() => {
-        const now = Date.now();
-        let changed = false;
-        for (const [id, p] of this.discoveredPeers.entries()) {
-          if (now - p.lastSeen > 8500) {
-            this.discoveredPeers.delete(id);
-            changed = true;
+    if (typeof BroadcastChannel !== 'undefined' && !this.discoveryBc) {
+      try {
+        this.discoveryBc = new BroadcastChannel(DISCOVERY_CHANNEL);
+        this.discoveryBc.onmessage = (ev) => this._handleDiscoveryMsg(ev.data);
+        const announce = () => {
+          const cfg = this.getConfig();
+          try {
+            this.discoveryBc?.postMessage({ type: 'HELLO', id: cfg.deviceId, name: cfg.deviceName, ts: Date.now() });
+          } catch { /* noop */ }
+        };
+        announce();
+        this._presenceTimer = setInterval(announce, 2500);
+        this._pruneTimer = setInterval(() => {
+          const now = Date.now();
+          let changed = false;
+          for (const [id, p] of this.discoveredPeers.entries()) {
+            if (now - p.lastSeen > 8500) {
+              this.discoveredPeers.delete(id);
+              changed = true;
+            }
           }
-        }
-        if (changed) this.emit('discovery', this.getDiscoveredPeers());
-      }, 3000);
-      logger.info('bc', 'Tab discovery active');
-    } catch (err) {
-      logger.warn('bc', 'BroadcastChannel unavailable', err);
+          if (changed) this.emit('discovery', this.getDiscoveredPeers());
+        }, 3000);
+        logger.info('bc', 'Tab discovery active');
+      } catch (err) {
+        logger.warn('bc', 'BroadcastChannel unavailable', err);
+      }
+    }
+
+    // Automatically activate Wi-Fi LAN discovery if served by lan-hub.py
+    if (LanHubClient.isAvailable() && !this.lanHub.es) {
+      const cfg = this.getConfig();
+      this.lanHub.start({
+        deviceId: cfg.deviceId,
+        deviceName: cfg.deviceName,
+        onPeers: (list) => {
+          this.lanPeers = list;
+          this.emit('discovery', this.getDiscoveredPeers());
+        },
+        onSignal: (msg) => this._handleLanSignal(msg),
+        onStatus: (st) => {
+          this.emit('lan-status', st);
+          this.emit('discovery', this.getDiscoveredPeers());
+        },
+      });
     }
   }
 
@@ -122,10 +144,54 @@ export class PeerTransport {
       this.discoveryBc.close();
       this.discoveryBc = null;
     }
+    this.lanHub.leave();
+  }
+
+  notifyNameChanged(newName) {
+    this.lanHub.rename(newName);
+    if (this.discoveryBc) {
+      const cfg = this.getConfig();
+      try { this.discoveryBc.postMessage({ type: 'HELLO', id: cfg.deviceId, name: newName, ts: Date.now() }); } catch { /* noop */ }
+    }
   }
 
   getDiscoveredPeers() {
-    return Array.from(this.discoveredPeers.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const merged = new Map();
+    for (const p of this.lanPeers) {
+      merged.set(p.id, { id: p.id, name: p.name, via: 'lan', isHost: Boolean(p.isHost) });
+    }
+    for (const p of this.discoveredPeers.values()) {
+      merged.set(p.id, { id: p.id, name: p.name, via: 'tab', lastSeen: p.lastSeen });
+    }
+    return Array.from(merged.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async connectLanPeer(targetId, targetName = 'Wi-Fi Device') {
+    if (!this.lanHub.active) throw new Error('LAN Hub is not connected.');
+    this.remotePeerName = targetName;
+    this.remotePeerId = targetId;
+    const offer = await this.createOfferInvite();
+    await this.lanHub.sendSignal(targetId, { type: 'offer', token: offer.token });
+    logger.info('lan', `Sent automatic WebRTC offer to "${targetName}"`);
+  }
+
+  async _handleLanSignal(msg) {
+    const payload = msg?.payload;
+    if (!payload || !msg.from) return;
+    try {
+      if (payload.type === 'offer' && payload.token) {
+        logger.info('lan', `Incoming Wi-Fi connection from "${msg.fromName}"`);
+        const ans = await this.acceptOfferAndCreateAnswer(payload.token);
+        await this.lanHub.sendSignal(msg.from, { type: 'answer', token: ans.token });
+        logger.info('lan', `Sent automatic WebRTC answer to "${msg.fromName}"`);
+      } else if (payload.type === 'answer' && payload.token) {
+        await this.applyAnswer(payload.token);
+        logger.info('lan', `Applied automatic WebRTC answer from "${msg.fromName}"`);
+      }
+    } catch (err) {
+      logger.error('lan', 'Automatic LAN signaling failed', err);
+      this._setState('error', err.message || 'Could not establish LAN connection.');
+    }
   }
 
   _handleDiscoveryMsg(msg) {

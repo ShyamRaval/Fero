@@ -1,5 +1,5 @@
 /* Fero Service Worker — Offline-First App Shell + Share Target */
-const SW_VERSION = '1.1.1';
+const SW_VERSION = '1.2.0';
 const CACHE_NAME = `fero-shell-v${SW_VERSION}`;
 
 const APP_SHELL = [
@@ -17,6 +17,7 @@ const APP_SHELL = [
   './js/main.js',
   './js/utils.js',
   './js/names.js',
+  './js/lan-radar.js',
   './js/logger.js',
   './js/storage.js',
   './js/zip.js',
@@ -137,24 +138,29 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Never intercept or cache LAN Hub signaling / SSE endpoints
+  if (url.pathname.includes('/__fero/')) {
+    return;
+  }
+
   // Only handle same-origin GET requests
   if (request.method !== 'GET' || url.origin !== self.location.origin) {
     return;
   }
 
-  // Navigation requests: cache-first with network fallback (works offline immediately)
+  // Navigation requests: network-first with cached fallback (works offline immediately)
   if (request.mode === 'navigate') {
     event.respondWith(
       (async () => {
         const cached = (await caches.match('./index.html')) || (await caches.match('./'));
         try {
           const fresh = await fetch(request);
-          if (fresh && fresh.ok) {
+          const cc = fresh?.headers?.get('cache-control') || '';
+          if (fresh && fresh.ok && !cc.includes('no-store')) {
             const cache = await caches.open(CACHE_NAME);
             cache.put('./index.html', fresh.clone());
-            return fresh;
           }
-          return cached || fresh;
+          return fresh || cached;
         } catch {
           return cached || Response.error();
         }

@@ -31,6 +31,7 @@ export function openConnectModal({
   const close = () => {
     stopCamera();
     unsubDisc();
+    unsubLan();
     unsubState();
     backdrop.remove();
     document.removeEventListener('keydown', onKey);
@@ -42,6 +43,16 @@ export function openConnectModal({
 
   const settings = getSettings();
   const internetEnabled = Boolean(settings.devUnlocked && settings.usePublicStun);
+  const lanActive = Boolean(transport.lanHub?.active);
+
+  const identityBadge = el('span', {
+    class: `badge ${internetEnabled ? 'warn' : (lanActive ? 'accent' : 'ok')}`,
+    title: internetEnabled
+      ? 'Cross-network STUN enabled in Developer Mode'
+      : lanActive
+        ? 'Local Wi-Fi auto-discovery active (auto-closes when tab closes)'
+        : 'Offline / local Wi-Fi only — zero external servers',
+  }, internetEnabled ? 'Internet STUN' : (lanActive ? 'LAN Hub · On' : 'Offline / LAN'));
 
   const identityRow = el('div', { class: 'identity-strip' },
     el('div', {
@@ -52,12 +63,7 @@ export function openConnectModal({
       el('span', { class: 'identity-label' }, 'This device'),
       el('strong', { class: 'identity-name' }, settings.deviceName)
     ),
-    el('span', {
-      class: `badge ${internetEnabled ? 'warn' : 'ok'}`,
-      title: internetEnabled
-        ? 'Cross-network STUN enabled in Developer Mode'
-        : 'Offline / local Wi-Fi only — zero external servers',
-    }, internetEnabled ? 'Internet STUN' : 'Offline / LAN')
+    identityBadge
   );
 
   const statusLine = el('div', { class: 'callout info hidden' });
@@ -199,11 +205,52 @@ export function openConnectModal({
   function renderHomeView() {
     clearEl(contentEl);
     const peers = transport.getDiscoveredPeers();
+    const isLan = Boolean(transport.lanHub?.active);
 
-    // Nearby same-device tabs (automatic zero-click discovery)
+    // LAN Hub Wi-Fi URL Card (only shown when running via lan-hub.py)
+    if (isLan && transport.lanHub.lanUrl) {
+      const lanUrl = transport.lanHub.lanUrl;
+      contentEl.appendChild(
+        el('div', { class: 'step-card', style: { gap: '8px' } },
+          el('div', { class: 'row-between' },
+            el('span', { class: 'section-label' }, 'Open on other Wi-Fi devices'),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-danger-soft btn-sm',
+              title: 'Close lan-hub.py and release port immediately',
+              onClick: async () => {
+                try {
+                  await transport.lanHub.stopHub();
+                  identityBadge.className = 'badge ok';
+                  identityBadge.textContent = 'Offline / LAN';
+                  setStatus('LAN Hub stopped and port released.', 'info');
+                  renderHomeView();
+                } catch (err) {
+                  setStatus(err.message || 'Could not stop LAN Hub.', 'warn');
+                }
+              },
+            }, 'Stop Hub')
+          ),
+          el('div', { class: 'row-inline', style: { justifyContent: 'space-between', flexWrap: 'nowrap' } },
+            el('code', { class: 'mono', style: { fontSize: 'var(--text-sm)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, lanUrl),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              onClick: async () => {
+                await copyText(lanUrl);
+                onToast('Wi-Fi URL copied', 'ok');
+              },
+            }, icon('copy', 12), 'Copy URL')
+          ),
+          el('span', { class: 'hint' }, 'No camera or code needed — any device opening that URL appears below automatically. Hub closes when tabs close.')
+        )
+      );
+    }
+
+    // Nearby devices (Wi-Fi LAN Hub + same-device BroadcastChannel tabs)
     const nearbySection = el('div', { class: 'connect-section' },
       el('div', { class: 'row-between' },
-        el('span', { class: 'section-label' }, 'Open on this device'),
+        el('span', { class: 'section-label' }, isLan ? 'Nearby devices (Wi-Fi & tabs)' : 'Open on this device'),
         peers.length === 0 ? el('button', {
           class: 'btn btn-ghost btn-sm',
           onClick: () => window.open(window.location.href.split('#')[0], '_blank', 'noopener'),
@@ -214,7 +261,7 @@ export function openConnectModal({
     if (peers.length > 0) {
       const list = el('div', { class: 'peer-list' });
       for (const p of peers) {
-        const isCurrent = transport.isOpen && transport.mode === 'broadcast' && transport.remotePeerId === p.id;
+        const isCurrent = transport.isOpen && transport.remotePeerId === p.id;
         list.appendChild(
           el('div', { class: 'peer-item' },
             el('div', { class: 'row-inline', style: { minWidth: 0, flexWrap: 'nowrap' } },
@@ -222,18 +269,25 @@ export function openConnectModal({
                 class: 'device-avatar sm',
                 style: { background: deviceColor(p.id) },
               }, deviceInitials(p.name)),
-              el('span', { class: 'peer-item-name' }, p.name)
+              el('div', { class: 'peer-item-info' },
+                el('span', { class: 'peer-item-name' }, p.name),
+                el('span', { class: 'peer-item-meta' }, p.via === 'lan' ? 'Same Wi-Fi · 1-tap connect' : 'Same device tab')
+              )
             ),
             isCurrent
               ? el('span', { class: 'badge ok' }, 'Connected')
               : el('button', {
                   class: 'btn btn-primary btn-sm',
-                  onClick: () => {
+                  onClick: async () => {
                     try {
-                      transport.connectBroadcastPeer(p.id, p.name);
-                      setStatus(`Linking with ${p.name}…`, 'info');
+                      setStatus(`Connecting to ${p.name}…`, 'info');
+                      if (p.via === 'lan') {
+                        await transport.connectLanPeer(p.id, p.name);
+                      } else {
+                        transport.connectBroadcastPeer(p.id, p.name);
+                      }
                     } catch (err) {
-                      setStatus(err.message, 'warn');
+                      setStatus(err.message || 'Could not connect.', 'warn');
                     }
                   },
                 }, 'Connect')
@@ -243,18 +297,22 @@ export function openConnectModal({
       nearbySection.appendChild(list);
     } else {
       nearbySection.appendChild(
-        el('p', { class: 'hint', style: { margin: 0 } }, 'Other Fero tabs on this device show up here automatically.')
+        el('p', { class: 'hint', style: { margin: 0 } },
+          isLan
+            ? 'Waiting for another device to open the Wi-Fi URL above…'
+            : 'Other Fero tabs on this device show up here automatically.'
+        )
       );
     }
     contentEl.appendChild(nearbySection);
 
-    // Primary 2-button cross-device flow
+    // Primary 2-button cross-device flow (always available as fallback / serverless mode)
     const pairSection = el('div', { class: 'connect-section' },
-      el('span', { class: 'section-label' }, 'Connect another phone or computer'),
+      el('span', { class: 'section-label' }, isLan ? 'Or pair manually' : 'Connect another phone or computer'),
       el('div', { class: 'connect-choice-grid' },
         el('button', {
           type: 'button',
-          class: 'connect-choice primary',
+          class: isLan ? 'connect-choice' : 'connect-choice primary',
           onClick: () => startInviteFlow(),
         },
           el('div', { class: 'choice-icon' }, icon('qr', 22)),
@@ -271,9 +329,11 @@ export function openConnectModal({
           el('span', null, 'Scan QR or paste a link')
         )
       ),
-      el('p', { class: 'hint', style: { margin: '2px 0 0', textAlign: 'center' } },
-        'Works offline on the same Wi-Fi or hotspot. Browsers cannot auto-scan Wi-Fi devices without a server.'
-      )
+      !isLan ? el('p', { class: 'hint', style: { margin: '2px 0 0', textAlign: 'center' } },
+        'Works offline on Wi-Fi/hotspot with no server. For 1-tap Wi-Fi scanning without cameras, run ',
+        el('a', { href: './lan-hub.py', download: 'lan-hub.py', style: { fontWeight: 600 } }, 'lan-hub.py'),
+        ' (closes automatically when your tab closes).'
+      ) : null
     );
     contentEl.appendChild(pairSection);
 
@@ -505,6 +565,15 @@ export function openConnectModal({
   }
 
   const unsubDisc = transport.on('discovery', () => {
+    if (view === 'home') renderHomeView();
+  });
+
+  const unsubLan = transport.on('lan-status', (st) => {
+    const active = Boolean(st?.active);
+    if (!internetEnabled) {
+      identityBadge.className = `badge ${active ? 'accent' : 'ok'}`;
+      identityBadge.textContent = active ? 'LAN Hub · On' : 'Offline / LAN';
+    }
     if (view === 'home') renderHomeView();
   });
 

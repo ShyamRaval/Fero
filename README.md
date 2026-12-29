@@ -15,36 +15,42 @@ Built with pure HTML, CSS, and vanilla ES Modules — zero runtime dependencies,
 - **Quick Look Previewer**
   - Safely previews images (SVGs rendered via `blob:` URL `<img>`), code/JSON/Markdown, formatted CSV tables, audio, video, and PDFs, plus SHA-256 verification and binary **Hex Peek** (in Developer Mode).
 - **Simple, Offline-First Connections**
-  - **Unique Device Names:** Every browser/device receives a friendly, memorable identity with a color avatar (e.g., `Amber Falcon · 4K`), editable in Settings.
+  - **Unique Device Names:** Every browser/device receives a friendly, memorable identity with a color avatar (e.g., `Cobalt Pebble · ZU`), editable in Settings.
   - **Same-Device Auto-Discovery:** Other open Fero tabs/windows appear automatically via `BroadcastChannel` for 1-click linking.
-  - **Compact QR & Link Pairing (Zero Backend):** Uses ultra-compact `FR3.`/`FR2.` WebRTC DataChannel tokens (shrinking LAN QR codes from `v18` down to `v10` for fast phone scanning), with `FR1.`/`FR0.` fallbacks, `#join=` URL hash links that auto-generate the reply QR, `.fero` handshake files, OS Share Sheet, and `BarcodeDetector` camera scanning.
-  - **Strictly Offline / LAN Only by Default:** Outbound STUN/internet servers are disabled (`iceServers: []`) unless explicitly unlocked and enabled in Developer Mode. *(Note: browsers do not allow web apps to broadcast mDNS/ARP scans across Wi-Fi without a server or native daemon, so cross-device pairing uses compact QR codes or links.)*
+  - **1-Tap Wi-Fi Scanning (Zero Dependencies, Offline):** Run the included [`lan-hub.py`](./lan-hub.py) (pure Python 3 standard library — no `pip install`, no internet). Devices opening the printed Wi-Fi URL automatically appear by name for **1-tap `Connect`** (no camera, no QR, no long codes). File contents never touch the hub — they still flow directly peer-to-peer over WebRTC. **The server automatically shuts down and releases its port a few seconds after your browser tab closes** (or instantly when you click **Stop Hub**).
+  - **Serverless QR & Link Pairing (No Script Required):** Ultra-compact `FR3.`/`FR2.` WebRTC DataChannel tokens (with `FR1.`/`FR0.` fallbacks), `#join=` URL hash links that auto-generate the reply QR, `.fero` handshake files, OS Share Sheet, and `BarcodeDetector` camera scanning.
+  - **Strictly Offline / LAN Only by Default:** Outbound STUN/internet servers are disabled (`iceServers: []`) unless explicitly unlocked and enabled in Developer Mode.
   - **Offline ZIP Export:** Bundle your Vault as a standalone `.zip` when you don't want to pair devices.
 - **Reliable Binary-Framed Transfer Protocol**
   - 17-byte binary chunk headers (zero base64 overhead), `bufferedAmount` backpressure control, pause/resume/cancel, and streaming incremental SHA-256 integrity verification (with a pure-JS fallback when `crypto.subtle` is unavailable on plain HTTP LAN).
   - Granular **Peer Permissions** (browse, upload, delete/rename — delete is off by default).
 - **Installable Offline-First PWA**
-  - Versioned Service Worker precache (`sw.js`, `fero-shell-v1.1.1`), `manifest.webmanifest`, standalone icons, OS Share Target handler (Android Chrome), offline indicator, and update reload prompt.
+  - Versioned Service Worker precache (`sw.js`, `fero-shell-v1.2.0`), `manifest.webmanifest`, standalone icons, OS Share Target handler (Android Chrome), offline indicator, and update reload prompt.
+
+## Offline Wi-Fi Hub (`lan-hub.py`)
+
+When you want automatic Wi-Fi discovery without cameras or typing pairing codes, run from the Fero folder on one device (laptop, desktop, or Android Termux):
+
+```bash
+python3 lan-hub.py
+```
+
+Options:
+- `--port 8080` — choose a preferred port (default `4173`, auto-picks the next free port if busy).
+- `--exit-with-host` — close the server and free the port as soon as the host (`127.0.0.1`) tab closes, even if remote tabs are still open.
+- `--idle-timeout 6` — seconds to wait after the last tab closes before shutting down (prevents closing on page reload).
+- `--no-open` — don't automatically launch the browser tab.
+
+Run only on a trusted local Wi-Fi or hotspot. File data never passes through `lan-hub.py` — it only relays tiny WebRTC pairing signals in memory.
 
 ## Developer Mode
 
 Developer Mode is intentionally hidden out of reach for everyday users.
 
-- **To unlock:** Open **Settings → About Fero** and tap/click the version label (`v1.1.1`) **7 times**.
-- **Includes:**
-  - **Logs:** Ring-buffer structured log stream (`info`, `proto`, `storage`, `warn`, `error`), search, auto-scroll, JSONL export.
-  - **Transport & SDP:** Live `RTCPeerConnection.getStats()`, RTT, candidate pair, `bufferedAmount`, throughput sparkline canvas, manual `PING`, and raw vs compressed SDP inspector.
-  - **Tuning & Bench:** **Allow internet / cross-network pairing (STUN)** toggle & custom STUN list, chunk size, backpressure high-water mark, SHA-256 toggle, compression toggle, simulated fault injection (delay/drop%), and memory-only 1 MB / 5 MB throughput benchmark.
-  - **Storage & PWA:** Vault size, blob/chunk counts, quota estimate, Service Worker status/update, cache inspector, orphan cleanup, and Vault wipe.
-  - **Capabilities:** Live browser API support matrix + sanitized diagnostics JSON report export.
-- **To lock & hide again:** Click **Hide** in the Developer Mode header (automatically restores Offline / LAN-only mode).
+- **To unlock:** Open **Settings → About Fero** and tap/click the version label (`v1.2.0`) **7 times**.
+- **Includes:** Logs (JSONL export), Transport & SDP (`getStats()`, sparkline, `PING`), Tuning & Bench (**Allow internet / cross-network pairing (STUN)** toggle, chunk size, backpressure, fault injection, 1 MB / 5 MB benchmark), Storage & PWA inspector, and Browser Capabilities matrix.
+- **To lock & hide again:** Click **Hide** in the Developer Mode header (restores Offline / LAN-only mode).
 
-## Running Locally
+## Running Without the Hub
 
-No build step is needed — serve the directory with any static HTTP server:
-
-```bash
-python3 -m http.server 4173
-```
-
-Then open `http://localhost:4173`. (PWA install, Service Worker, File System Access API, and camera scanning require `https://` or `http://localhost`.)
+No build step is needed — serve statically with any web server (`python3 -m http.server 4173`) or host on GitHub Pages / Cloudflare Pages / Netlify.
