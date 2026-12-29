@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to publish assets to (e.g. v1.3.0)'
+        description: 'Release tag to publish assets to (e.g. v2.0.0)'
         required: false
-        default: 'v1.3.0'
+        default: 'v2.0.0'
       android_only:
         description: 'Build & upload Android APK only'
         type: boolean
@@ -31,9 +31,9 @@ jobs:
           - platform: windows-latest
             args: ''
           - platform: macos-latest
-            args: '--target aarch64-apple-darwin'
-          - platform: macos-latest
             args: '--target x86_64-apple-darwin'
+          - platform: macos-latest
+            args: '--target aarch64-apple-darwin'
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -56,7 +56,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      - name: Prepare static Fero web bundle
+      - name: Prepare static Fero UI bundle
         run: node scripts/prepare-dist.mjs
 
       - name: Install Tauri CLI
@@ -71,7 +71,7 @@ jobs:
         with:
           tagName: ${{ inputs.release_tag || github.ref_name }}
           releaseName: 'Fero ${{ inputs.release_tag || github.ref_name }}'
-          releaseBody: 'Zero-cost native Fero builds (Windows, macOS, Linux, Android). Verify checksums or install updates automatically when signing keys are configured.'
+          releaseBody: 'Fero v2.0.0 — Full native LAN file sharing (Xender-simple radar, direct streaming, multi-peer, zero-install browser guest mode). Free & open-source.'
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
@@ -110,10 +110,10 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
 
-      - name: Prepare static Fero web bundle
+      - name: Prepare static Fero UI bundle
         run: node scripts/prepare-dist.mjs
 
-      - name: Install Tauri CLI & initialize Android project
+      - name: Install Tauri CLI, init Android & patch LAN permissions
         run: |
           cat > package.json <<'EOF'
           {
@@ -126,6 +126,27 @@ jobs:
           EOF
           npm install --no-save @tauri-apps/cli@^2
           npx tauri android init --ci
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          txt = manifest.read_text(encoding="utf-8")
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.ACCESS_WIFI_STATE",
+              "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+          ]
+          inject = "".join(
+              f'    <uses-permission android:name="{p}" />\n'
+              for p in perms if p not in txt
+          )
+          if inject:
+              txt = txt.replace("<application", inject + "    <application", 1)
+          if 'android:usesCleartextTraffic="true"' not in txt:
+              txt = txt.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+          manifest.write_text(txt, encoding="utf-8")
+          print("Patched AndroidManifest.xml with LAN cleartext & Wi-Fi permissions.")
+          PY
 
       - name: Build Android APK
         run: |
@@ -142,3 +163,61 @@ jobs:
           cp "$APK" "Fero-${RELEASE_TAG}-android-arm64.apk"
           gh release upload "${RELEASE_TAG}" "Fero-${RELEASE_TAG}-android-arm64.apk" --clobber || \
           gh release create "${RELEASE_TAG}" "Fero-${RELEASE_TAG}-android-arm64.apk" --title "Fero ${RELEASE_TAG}" --notes "Android APK build"
+
+  publish-latest-json:
+    needs: [build-desktop, build-android]
+    if: always() && (needs.build-desktop.result == 'success' || needs.build-android.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish latest.json release metadata (if not already uploaded by signed updater)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from datetime import datetime, timezone
+
+          tag = os.environ["RELEASE_TAG"]
+          raw = subprocess.check_output(
+              ["gh", "release", "view", tag, "--json", "assets,url"],
+              text=True,
+          )
+          data = json.loads(raw)
+          assets = data.get("assets", [])
+          names = {a["name"] for a in assets}
+          if "latest.json" in names:
+              print("Signed latest.json already present — keeping it.")
+              raise SystemExit(0)
+
+          def find_url(pred):
+              for a in assets:
+                  if pred(a["name"]):
+                      return a["url"]
+              return None
+
+          platforms = {}
+          mapping = {
+              "android-aarch64": lambda n: n.endswith(".apk"),
+              "windows-x86_64": lambda n: n.endswith("-setup.exe") or n.endswith(".msi"),
+              "linux-x86_64": lambda n: n.endswith(".AppImage") or n.endswith(".deb"),
+              "darwin-x86_64": lambda n: n.endswith("_x64.dmg"),
+              "darwin-aarch64": lambda n: n.endswith("_aarch64.dmg"),
+          }
+          for key, pred in mapping.items():
+              u = find_url(pred)
+              if u:
+                  platforms[key] = {"url": u}
+
+          manifest = {
+              "version": tag.lstrip("v"),
+              "notes": f"Fero {tag} — Native LAN file sharing for Windows, macOS, Linux, and Android.",
+              "pub_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "url": data["url"],
+              "platforms": platforms,
+          }
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          subprocess.check_call(["gh", "release", "upload", tag, "latest.json", "--clobber"])
+          print("Published latest.json:", json.dumps(manifest, indent=2))
+          PY

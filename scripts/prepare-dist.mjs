@@ -1,4 +1,4 @@
-/* Copies only static web assets into dist/ for Tauri bundling (excludes .git, src-tauri, scripts, .py) */
+/* Copies only Fero's static UI assets into dist/ for Tauri bundling & guest browser serving */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,8 +8,6 @@ const dist = path.join(root, 'dist');
 
 const ITEMS = [
   'index.html',
-  'manifest.webmanifest',
-  'sw.js',
   'css',
   'js',
   'icons',
@@ -22,9 +20,9 @@ for (const item of ITEMS) {
   const src = path.join(root, item);
   const dst = path.join(dist, item);
   if (!fs.existsSync(src)) {
-    throw new Error(`Missing required web asset: ${item}`);
+    throw new Error(`Missing required asset: ${item}`);
   }
   fs.cpSync(src, dst, { recursive: true });
 }
 
-console.log(`Prepared clean Fero web bundle at ${dist} (${ITEMS.length} entries).`);
+console.log(`Prepared clean Fero v2 native UI bundle at ${dist} (${ITEMS.length} entries).`);

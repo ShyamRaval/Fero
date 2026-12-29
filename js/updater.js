@@ -1,22 +1,19 @@
-/* Fero Release Update Checker — Zero-Cost GitHub Releases + Tauri Desktop Updater */
+/* Fero Native Release Update Checker — Zero-Cost GitHub Releases + Tauri Desktop Updater */
 import { logger } from './logger.js';
 
 export const RELEASE_LATEST_JSON = 'https://github.com/ShyamRaval/Fero/releases/latest/download/latest.json';
 export const RELEASE_LATEST_PAGE = 'https://github.com/ShyamRaval/Fero/releases/latest';
 
-export function isNativeRuntime() {
-  return Boolean(
-    window.__TAURI__?.core?.invoke ||
-    document.querySelector('meta[name="fero-native"]')
-  );
+export function isTauriRuntime() {
+  return Boolean(window.__TAURI__?.core?.invoke);
 }
 
 export function isTauriDesktop() {
-  return Boolean(window.__TAURI__?.core?.invoke) && !/Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  return isTauriRuntime() && !/Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 }
 
-export function isNativeAndroid() {
-  return /Android/i.test(navigator.userAgent) && isNativeRuntime();
+export function isTauriAndroid() {
+  return isTauriRuntime() && /Android/i.test(navigator.userAgent);
 }
 
 export function compareVersions(a, b) {
@@ -33,12 +30,8 @@ export function compareVersions(a, b) {
   return 0;
 }
 
-/**
- * Checks GitHub Releases (or Tauri signed updater on desktop) for a newer version.
- * Fails silently offline so offline-first usage is never interrupted.
- */
 export async function checkForAppUpdate(currentVersion) {
-  // Desktop Tauri app: prefer Ed25519 signature-verified updater IPC
+  // Desktop Tauri app: prefer Ed25519 signature-verified updater IPC when configured
   if (isTauriDesktop()) {
     try {
       const res = await window.__TAURI__.core.invoke('check_for_updates');
@@ -55,15 +48,11 @@ export async function checkForAppUpdate(currentVersion) {
         return { available: false, checked: true, source: 'tauri' };
       }
     } catch (err) {
-      logger.warn('app', 'Desktop updater check unavailable, falling back to release metadata', err?.message || err);
+      logger.warn('app', 'Signed updater check skipped; falling back to latest.json', err?.message || err);
     }
   }
 
-  // Fallback / Android APK / manual Settings check: read-only latest.json from GitHub Releases
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return { available: false, checked: false, offline: true };
-  }
-
+  // Fallback for unsigned desktop builds & Android APK: read-only GitHub Releases latest.json
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), 6000) : null;
   try {
@@ -75,18 +64,22 @@ export async function checkForAppUpdate(currentVersion) {
     const data = await resp.json();
     const remoteVer = String(data?.version || '').replace(/^v/i, '');
     if (remoteVer && compareVersions(remoteVer, currentVersion) > 0) {
-      // Pick Android APK asset when available
+      const platforms = data?.platforms || {};
       let downloadUrl = RELEASE_LATEST_PAGE;
-      if (isNativeAndroid() && data?.platforms?.['android-aarch64']?.url) {
-        downloadUrl = data.platforms['android-aarch64'].url;
-      } else if (data?.url) {
-        downloadUrl = data.url;
+      if (isTauriAndroid() && platforms['android-aarch64']?.url) {
+        downloadUrl = platforms['android-aarch64'].url;
+      } else if (/Windows/i.test(navigator.userAgent) && platforms['windows-x86_64']?.url) {
+        downloadUrl = platforms['windows-x86_64'].url;
+      } else if (/Mac/i.test(navigator.userAgent) && platforms['darwin-x86_64']?.url) {
+        downloadUrl = platforms['darwin-x86_64'].url;
+      } else if (/Linux/i.test(navigator.userAgent) && platforms['linux-x86_64']?.url) {
+        downloadUrl = platforms['linux-x86_64'].url;
       }
       return {
         available: true,
         version: remoteVer,
         notes: data?.notes || '',
-        source: isNativeAndroid() ? 'android' : 'github',
+        source: isTauriAndroid() ? 'android' : 'github',
         url: downloadUrl,
       };
     }
@@ -99,6 +92,6 @@ export async function checkForAppUpdate(currentVersion) {
 }
 
 export async function installTauriUpdate() {
-  if (!isTauriDesktop()) throw new Error('In-app auto-install is available in the desktop app.');
+  if (!isTauriDesktop()) throw new Error('In-app auto-install is desktop only.');
   return window.__TAURI__.core.invoke('install_update');
 }

@@ -1,88 +1,76 @@
-/* Fero Main Application Bootstrap & Multi-Peer Orchestration */
+/* Fero v2.0.0 — Xender-Simple Native App, Zero-Install Web Guest & Download Landing */
 import {
-  el, clearEl, uid, formatBytes, normalizePath, joinPath, parentPath,
-  sanitizeName, downloadBlob, clamp,
+  el, clearEl, formatBytes, formatSpeed, formatDuration, copyText, fileKind,
 } from './utils.js';
+import { createQrSvgElement } from './qr.js';
+import { deviceColor, deviceInitials } from './names.js';
 import { logger } from './logger.js';
-import { VaultStorage, LocalFolderAdapter, drainShareTargetInbox } from './storage.js';
-import { buildZipBlob } from './zip.js';
-import { PeerManager } from './peers.js';
-import { icon } from './ui/icons.js';
-import { renderExplorerBody, renderBreadcrumbs } from './ui/explorer.js';
-import { openPreviewModal } from './ui/preview.js';
-import { openConnectModal } from './ui/connect.js';
+import { icon, iconForKind } from './ui/icons.js';
 import { renderTransfersList } from './ui/transfers.js';
 import { DevToolsPanel } from './ui/devtools.js';
-import { generateDeviceName } from './names.js';
 import {
-  isNativeRuntime, isTauriDesktop, checkForAppUpdate, installTauriUpdate, RELEASE_LATEST_PAGE,
+  isTauriRuntime, isTauriDesktop, checkForAppUpdate, installTauriUpdate, RELEASE_LATEST_PAGE,
 } from './updater.js';
 
-const SETTINGS_KEY = 'fero-settings-v1';
-const APP_VERSION = '1.3.0';
-const GENERIC_OLD_NAMES = new Set(['iPhone', 'iPad', 'Android Device', 'Mac', 'Windows PC', 'Linux PC', 'My Device']);
+const APP_VERSION = '2.0.0';
+const IS_NATIVE = isTauriRuntime();
+const IS_GUEST = Boolean(document.querySelector('meta[name="fero-guest"]'));
+const GUEST_HOST_NAME = document.querySelector('meta[name="fero-host-name"]')?.getAttribute('content') || 'Fero Host';
 
-function loadSettings() {
-  const newId = uid('dev');
-  const defaults = {
-    deviceId: newId,
-    deviceName: generateDeviceName(newId),
-    deviceNameCustomized: false,
-    theme: 'dark', // dark (default obsidian monochrome) | light | system
-    autoCheckUpdates: isNativeRuntime(), // native defaults ON; pure PWA uses Service Worker updates
-    devUnlocked: false,
-    devMode: false,
-    usePublicStun: false,
-    customStunUrls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'],
-    compressSignal: true,
-    perms: { browse: true, upload: true, delete: false },
-    tuning: {
-      chunkSize: 65536,
-      highWaterMark: 1048576,
-      verifyHash: true,
-      faultDelayMs: 0,
-      faultDropPct: 0,
-    },
-    splitPct: 50,
-  };
-  try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw);
-    const merged = {
-      ...defaults,
-      ...parsed,
-      perms: { ...defaults.perms, ...(parsed.perms || {}) },
-      tuning: { ...defaults.tuning, ...(parsed.tuning || {}) },
-    };
-    if (!merged.deviceNameCustomized && (!merged.deviceName || GENERIC_OLD_NAMES.has(merged.deviceName))) {
-      merged.deviceName = generateDeviceName(merged.deviceId);
-    }
-    if (!merged.devUnlocked) {
-      merged.devMode = false;
-      merged.usePublicStun = false;
-    }
-    return merged;
-  } catch {
-    return defaults;
-  }
-}
+const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+const listen = (ev, cb) => window.__TAURI__.event.listen(ev, cb);
 
-const settings = loadSettings();
-function saveSettings() {
-  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* noop */ }
-}
+/* Shared State */
+const state = {
+  // Identity & config
+  deviceId: '',
+  deviceName: IS_GUEST ? 'Browser Guest' : 'Fero',
+  os: 'Device',
+  shareDir: '',
+  shareDirName: 'Fero',
+  perms: { browse: true, upload: true, delete: false },
+  theme: 'dark',
+  autoCheckUpdates: IS_NATIVE,
+  devUnlocked: false,
+  devMode: false,
 
-function getEffectiveIceServers() {
-  // Strictly offline/LAN only unless Developer Mode is unlocked AND STUN is explicitly enabled
-  if (!settings.devUnlocked || !settings.usePublicStun) return [];
-  const urls = (settings.customStunUrls || []).filter(Boolean);
-  return urls.length ? [{ urls }] : [];
-}
+  // Network & discovery
+  lanInfo: null, // { active, port, lanUrl, ip, clientCount }
+  guestPeers: [],
+  mdnsPeers: new Map(),     // id -> peer
+  scanPeers: new Map(),     // id -> peer
+  connectedPeers: new Map(), // id -> { id, name, os, url, perms, path, entries, loading, error, selected }
+  scanning: false,
 
-/* Theme Handling */
+  // Navigation
+  tab: 'home',              // 'home' | 'files'
+  activeFileTarget: 'local', // 'local' | peerId
+  localPath: '/',
+  localEntries: [],
+  localLoading: false,
+  localError: null,
+  localSelected: new Set(),
+  searchQuery: '',
+
+  // Pending OS-picked files waiting for user to tap a peer ("Xender Send first" flow)
+  pendingSendFiles: [], // File[]
+
+  // Transfers: id -> transferRecord
+  transfers: new Map(),
+  drawerOpen: false,
+  drawerBodyEl: null,
+
+  // Updates
+  availableRelease: null,
+};
+
+let devtools = null;
+let drawerBackdropEl = null;
+let scanTimer = null;
+
+/* Theme */
 function applyTheme() {
-  const pref = settings.theme;
+  const pref = state.theme;
   const resolved = pref === 'system'
     ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
     : pref;
@@ -90,1028 +78,76 @@ function applyTheme() {
   const meta = document.getElementById('meta-theme-color');
   if (meta) meta.setAttribute('content', resolved === 'dark' ? '#0a0a0a' : '#fafafa');
   const btn = document.getElementById('btn-theme');
-  if (btn) {
-    clearEl(btn);
-    btn.appendChild(icon(resolved === 'dark' ? 'sun' : 'moon', 17));
-  }
+  if (btn) { clearEl(btn); btn.appendChild(icon(resolved === 'dark' ? 'sun' : 'moon', 16)); }
 }
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-  if (settings.theme === 'system') applyTheme();
+  if (state.theme === 'system') applyTheme();
 });
 
-/* Toast Helper */
-const toastContainer = document.getElementById('toast-container');
-function showToast(message, kind = 'default', durationMs = 3200) {
-  const node = el('div', { class: `toast ${kind}`, role: 'status' }, message);
-  toastContainer.appendChild(node);
+/* Toasts */
+function showToast(msg, kind = 'default', ms = 3000) {
+  const box = document.getElementById('toast-container');
+  const node = el('div', { class: `toast ${kind}`, role: 'status' }, msg);
+  box.appendChild(node);
   setTimeout(() => {
     node.style.opacity = '0';
     node.style.transition = 'opacity 180ms';
     setTimeout(() => node.remove(), 200);
-  }, durationMs);
+  }, ms);
 }
 
-/* Core Instances */
-const vault = new VaultStorage();
-const localFolder = new LocalFolderAdapter();
-
-const state = {
-  localSource: 'vault', // 'vault' | 'folder'
-  localPath: '/',
-  localEntries: [],
-  localLoading: false,
-  localError: null,
-  localSearch: '',
-  localSort: 'name:asc',
-  localView: 'list',
-  localSelected: new Set(),
-
-  mobilePane: 'local',
-  transfersDrawerOpen: false,
-  transfersBodyEl: null,
-  deferredInstallPrompt: null,
-  waitingSwWorker: null,
-  availableRelease: null,
-  updateBannerMode: null, // 'sw' | 'release'
-  draggedLocalEntry: null,
-};
-
-function getActiveLocalSource() {
-  if (state.localSource === 'folder' && localFolder.isOpen) {
-    return { adapter: localFolder, label: localFolder.rootName || 'Local Folder', writable: localFolder.writable };
-  }
-  return { adapter: vault, label: 'Vault', writable: true };
-}
-
-const peerManager = new PeerManager({
-  getConfig: () => ({
-    deviceId: settings.deviceId,
-    deviceName: settings.deviceName,
-    iceServers: getEffectiveIceServers(),
-    compressSignal: settings.compressSignal,
-    highWaterMark: settings.tuning.highWaterMark,
-  }),
-  getLocalSource: getActiveLocalSource,
-  vault,
-  getSettings: () => settings,
-  onEvent: (eventName, payload) => {
-    if (eventName === 'peer-info') {
-      updateConnectionUI();
-      if (payload?.info && payload.session === peerManager.getActiveSession()) {
-        payload.session.path = '/';
-        payload.session.selected.clear();
-        refreshRemote(payload.session);
-      } else {
-        renderRemotePane();
-      }
-    } else if (eventName === 'transfers') {
-      updateTransferBadges(payload);
-      if (state.transfersDrawerOpen && state.transfersBodyEl) {
-        renderTransfersList(state.transfersBodyEl, payload, transferHandlers);
-      }
-    } else if (eventName === 'local-changed') {
-      refreshLocal();
-      peerManager.notifyLocalChanged(payload?.path || '/', payload?.session?.key || null);
-    } else if (eventName === 'remote-changed') {
-      if (payload?.session && payload.session === peerManager.getActiveSession()) {
-        refreshRemote(payload.session);
-      }
-    } else if (eventName === 'download-ready') {
-      downloadBlob(payload.blob, payload.name);
-      showToast(`Downloaded "${payload.name}"`, 'ok');
-    }
-  },
-});
-
-const devtools = new DevToolsPanel(document.getElementById('devtools-dock'), {
-  peerManager,
-  vault,
-  appVersion: APP_VERSION,
-  getSettings: () => settings,
-  updateTuning: (patch) => {
-    if ('compressSignal' in patch) settings.compressSignal = patch.compressSignal;
-    if ('customStunUrls' in patch) settings.customStunUrls = patch.customStunUrls;
-    if ('usePublicStun' in patch) settings.usePublicStun = Boolean(patch.usePublicStun);
-    const tKeys = ['chunkSize', 'highWaterMark', 'verifyHash', 'faultDelayMs', 'faultDropPct'];
-    for (const k of tKeys) {
-      if (k in patch) settings.tuning[k] = patch[k];
-    }
-    saveSettings();
-    logger.info('app', 'Updated protocol tuning', patch);
-  },
-  onClose: () => toggleDevMode(false),
-  onLock: () => lockDevMode(),
-  onVaultChanged: () => refreshLocal(),
-  onToast: showToast,
-});
-
-/* Transfer Handlers (routed by peerKey + transfer id) */
-const transferHandlers = {
-  onPause: (peerKey, id) => peerManager.pauseTransfer(peerKey, id),
-  onResume: (peerKey, id) => peerManager.resumeTransfer(peerKey, id),
-  onCancel: (peerKey, id) => peerManager.cancelTransfer(peerKey, id),
-  onLocate: async (vaultPath) => {
-    closeTransfersDrawer();
-    state.localSource = 'vault';
-    state.localPath = parentPath(vaultPath);
-    state.mobilePane = 'local';
-    syncMobilePaneSwitch();
-    syncSourceTabs();
-    await refreshLocal();
-  },
-};
-
-function updateTransferBadges(list) {
-  const active = list.filter((t) => t.status === 'active' || t.status === 'queued').length;
-  for (const id of ['transfer-badge', 'mob-transfer-badge']) {
-    const b = document.getElementById(id);
-    if (!b) continue;
-    b.textContent = String(active);
-    b.classList.toggle('hidden', active === 0);
-  }
-}
-
-/* Populate Static Header & Toolbar Icons */
+/* Icons */
 function initIcons() {
   const put = (id, name, size = 16) => {
-    const node = document.getElementById(id);
-    if (node) { clearEl(node); node.appendChild(icon(name, size)); }
+    const n = document.getElementById(id);
+    if (n) { clearEl(n); n.appendChild(icon(name, size)); }
   };
-  put('ico-install', 'downloadApp', 16);
-  put('ico-connect', 'link', 16);
-  put('ico-transfers', 'swap', 16);
-  put('btn-settings', 'settings', 17);
-  put('ico-local-search', 'search', 13);
-  put('ico-remote-search', 'search', 13);
-  put('local-view-list', 'list', 13);
-  put('local-view-grid', 'grid', 13);
-  put('remote-view-list', 'list', 13);
-  put('remote-view-grid', 'grid', 13);
-  put('mico-files', 'folder', 20);
-  put('mico-connect', 'link', 20);
-  put('mico-transfers', 'swap', 20);
-  put('mico-settings', 'settings', 20);
+  put('ico-home', 'laptop', 15);
+  put('ico-files', 'folder', 15);
+  put('ico-transfers', 'swap', 15);
+  put('btn-settings', 'settings', 16);
+  put('mico-home', 'laptop', 19);
+  put('mico-files', 'folder', 19);
+  put('mico-transfers', 'swap', 19);
+  put('mico-settings', 'settings', 19);
 }
 
-/* Local & Remote Data Loading */
-async function refreshLocal() {
-  const src = getActiveLocalSource();
-  if (state.localSource === 'folder' && !localFolder.isOpen) {
-    state.localEntries = [];
-    state.localError = null;
-    renderLocalPane();
-    return;
-  }
-  state.localLoading = true;
-  state.localError = null;
-  renderLocalPane();
-  try {
-    state.localEntries = await src.adapter.listDir(state.localPath);
-  } catch (err) {
-    state.localError = err?.message || String(err);
-    state.localEntries = [];
-  } finally {
-    state.localLoading = false;
-    renderLocalPane();
+/* Transfers helpers */
+function upsertTransfer(t) {
+  if (!t || !t.id) return;
+  const existing = state.transfers.get(t.id) || {};
+  const merged = { ...existing, ...t };
+  state.transfers.set(t.id, merged);
+  updateTransferBadges();
+  if (state.drawerOpen && state.drawerBodyEl) {
+    renderTransfersList(state.drawerBodyEl, getTransfersSorted(), {
+      onOpenFolder: () => { if (IS_NATIVE) invoke('open_share_folder').catch(() => {}); },
+    });
   }
 }
 
-async function refreshRemote(session = peerManager.getActiveSession()) {
-  if (!session || !session.transport.isOpen) {
-    renderRemotePane();
-    return;
-  }
-  session.loading = true;
-  session.error = null;
-  if (session === peerManager.getActiveSession()) renderRemotePane();
-  try {
-    const res = await session.protocol.listRemote(session.path);
-    session.entries = res.entries || [];
-    session.sourceLabel = res.sourceLabel || 'Shelf';
-  } catch (err) {
-    session.error = err?.message || String(err);
-    session.entries = [];
-  } finally {
-    session.loading = false;
-    if (session === peerManager.getActiveSession()) renderRemotePane();
+function getTransfersSorted() {
+  return Array.from(state.transfers.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+function updateTransferBadges() {
+  const active = Array.from(state.transfers.values()).filter((t) => t.status === 'active').length;
+  for (const id of ['transfer-badge', 'mob-transfer-badge']) {
+    const node = document.getElementById(id);
+    if (!node) continue;
+    node.textContent = String(active);
+    node.classList.toggle('hidden', active === 0);
   }
 }
 
-/* Render Pane Headers, Peer Tabs, Selection Bars & Bodies */
-function syncSourceTabs() {
-  document.getElementById('src-tab-vault').classList.toggle('active', state.localSource === 'vault');
-  document.getElementById('src-tab-folder').classList.toggle('active', state.localSource === 'folder');
-  document.getElementById('src-tab-vault').setAttribute('aria-selected', String(state.localSource === 'vault'));
-  document.getElementById('src-tab-folder').setAttribute('aria-selected', String(state.localSource === 'folder'));
-}
-
-function renderLocalPane() {
-  const src = getActiveLocalSource();
-  const connectedCount = peerManager.connectedCount;
-  const anyConnected = connectedCount > 0;
-  const actionsEl = document.getElementById('local-header-actions');
-  clearEl(actionsEl);
-
-  if (state.localSource === 'folder' && !localFolder.isOpen) {
-    actionsEl.appendChild(
-      el('button', {
-        class: 'btn btn-primary btn-sm',
-        onClick: openLocalFolderPicker,
-      }, icon('hardDrive', 13), 'Open Folder')
-    );
-  } else {
-    if (src.writable) {
-      actionsEl.appendChild(
-        el('button', {
-          class: 'btn btn-ghost btn-sm',
-          title: 'New folder',
-          onClick: createNewLocalFolder,
-        }, icon('folderPlus', 14))
-      );
-      actionsEl.appendChild(
-        el('button', {
-          class: 'btn btn-primary btn-sm',
-          title: 'Add files to this folder',
-          onClick: () => document.getElementById('hidden-file-input').click(),
-        }, icon('upload', 13), 'Add')
-      );
-    } else {
-      actionsEl.appendChild(
-        el('button', {
-          class: 'btn btn-secondary btn-sm',
-          onClick: openLocalFolderPicker,
-        }, 'Change')
-      );
-    }
-    actionsEl.appendChild(
-      el('button', {
-        class: 'btn-icon',
-        title: 'Refresh',
-        'aria-label': 'Refresh local files',
-        onClick: () => refreshLocal(),
-      }, icon('refresh', 14))
-    );
-  }
-
-  renderBreadcrumbs(
-    document.getElementById('local-breadcrumbs'),
-    state.localSource === 'folder' && localFolder.isOpen ? localFolder.rootName : 'Vault',
-    state.localPath,
-    (p) => { state.localPath = p; state.localSelected.clear(); refreshLocal(); }
-  );
-
-  // Selection bar (adds "Send to all" when >= 2 peers are connected simultaneously)
-  const selBar = document.getElementById('local-sel-bar');
-  if (state.localSelected.size > 0) {
-    selBar.classList.remove('hidden');
-    clearEl(selBar);
-    const chosen = state.localEntries.filter((e) => state.localSelected.has(e.path));
-    selBar.appendChild(el('span', null, `${chosen.length} selected`));
-    selBar.appendChild(
-      el('div', { class: 'selection-actions' },
-        anyConnected ? el('button', {
-          class: 'btn btn-primary btn-sm',
-          onClick: () => sendLocalEntries(chosen, peerManager.getActiveSession()),
-        }, icon('send', 12), 'Send') : null,
-        connectedCount >= 2 ? el('button', {
-          class: 'btn btn-secondary btn-sm',
-          title: `Send simultaneously to all ${connectedCount} connected peers`,
-          onClick: () => sendLocalEntriesToAll(chosen),
-        }, icon('swap', 12), `Send to all (${connectedCount})`) : null,
-        el('button', {
-          class: 'btn btn-secondary btn-sm',
-          onClick: () => downloadLocalEntries(chosen),
-        }, icon('download', 12), chosen.length > 1 || chosen.some((c) => c.isDir) ? 'ZIP' : 'Download'),
-        navigator.share ? el('button', {
-          class: 'btn btn-ghost btn-sm',
-          onClick: () => shareLocalEntries(chosen),
-        }, icon('share', 12), 'Share') : null,
-        src.writable ? el('button', {
-          class: 'btn btn-danger-soft btn-sm',
-          onClick: () => deleteLocalEntries(chosen),
-        }, icon('trash', 12)) : null,
-        el('button', {
-          class: 'btn btn-ghost btn-sm',
-          onClick: () => { state.localSelected.clear(); renderLocalPane(); },
-        }, 'Clear')
-      )
-    );
-  } else {
-    selBar.classList.add('hidden');
-  }
-
-  const [sortBy, sortDir] = state.localSort.split(':');
-  const folderEmpty = (state.localSource === 'folder' && !localFolder.isOpen)
-    ? el('div', { class: 'empty-state' },
-        el('div', { class: 'empty-icon-wrap' }, icon('hardDrive', 24)),
-        el('h2', null, 'Browse a folder on this device'),
-        el('p', null, localFolder.supportsNativePicker
-          ? 'Open any local directory to browse, preview, and share its files directly with other devices — nothing is uploaded anywhere.'
-          : 'Pick a folder from your device to browse and share its files directly. (Your browser uses read-only folder import.)'
-        ),
-        el('div', { class: 'empty-actions' },
-          el('button', { class: 'btn btn-primary', onClick: openLocalFolderPicker }, icon('folder', 15), 'Choose Folder'),
-          el('button', {
-            class: 'btn btn-secondary',
-            onClick: () => { state.localSource = 'vault'; state.localPath = '/'; syncSourceTabs(); refreshLocal(); },
-          }, 'Back to Vault')
-        )
-      )
-    : null;
-
-  renderExplorerBody(document.getElementById('local-body'), {
-    paneType: 'local',
-    entries: state.localEntries,
-    loading: state.localLoading,
-    error: state.localError,
-    search: state.localSearch,
-    sortBy,
-    sortDir,
-    viewMode: state.localView,
-    selected: state.localSelected,
-    canSend: anyConnected,
-    canModify: src.writable,
-    isDisconnected: Boolean(folderEmpty),
-    emptyState: folderEmpty,
-    onOpen: (entry) => {
-      if (entry.isDir) {
-        state.localPath = entry.path;
-        state.localSelected.clear();
-        refreshLocal();
-      } else {
-        openPreviewModal({
-          entry,
-          origin: 'local',
-          getBlob: () => src.adapter.getFileBlob(entry.path),
-          canSend: anyConnected,
-          devMode: settings.devUnlocked && settings.devMode,
-          onSendOrPull: (e) => sendLocalEntries([e], peerManager.getActiveSession()),
-          onToast: showToast,
-        });
-      }
-    },
-    onToggleSelect: (p) => {
-      if (state.localSelected.has(p)) state.localSelected.delete(p);
-      else state.localSelected.add(p);
-      renderLocalPane();
-    },
-    onToggleSelectAll: (paths, sel) => {
-      if (sel) paths.forEach((p) => state.localSelected.add(p));
-      else paths.forEach((p) => state.localSelected.delete(p));
-      renderLocalPane();
-    },
-    onPrimaryTransfer: (entry) => sendLocalEntries([entry], peerManager.getActiveSession()),
-    onDownload: (entry) => downloadLocalEntries([entry]),
-    onRename: (entry) => renameLocalEntry(entry),
-    onDelete: (entry) => deleteLocalEntries([entry]),
-    onDragStartEntry: (ev, entry) => {
-      state.draggedLocalEntry = entry;
-      try { ev.dataTransfer.setData('application/x-fero-local', entry.path); } catch { /* noop */ }
-      ev.dataTransfer.effectAllowed = 'copy';
-    },
-  });
-
-  const totalBytes = state.localEntries.reduce((acc, e) => acc + (e.isDir ? 0 : e.size || 0), 0);
-  document.getElementById('local-footer-left').textContent =
-    `${state.localEntries.length} ${state.localEntries.length === 1 ? 'item' : 'items'}${totalBytes ? ` · ${formatBytes(totalBytes)}` : ''}`;
-  document.getElementById('local-footer-right').textContent =
-    state.localSource === 'folder'
-      ? (localFolder.isOpen ? `${localFolder.mode === 'fsa' ? 'Disk Folder' : 'Imported Folder'}${localFolder.writable ? '' : ' (RO)'}` : 'Folder not opened')
-      : 'Offline Vault';
-}
-
-function renderPeerTabs() {
-  const strip = document.getElementById('remote-peer-tabs');
-  const connected = peerManager.getConnectedSessions();
-  const active = peerManager.getActiveSession();
-
-  if (connected.length === 0) {
-    strip.classList.add('hidden');
-    clearEl(strip);
-    return;
-  }
-
-  strip.classList.remove('hidden');
-  clearEl(strip);
-  for (const s of connected) {
-    const name = s.remoteInfo?.deviceName || s.peerName || 'Peer';
-    const isAct = active?.key === s.key;
-    strip.appendChild(
-      el('div', {
-        class: `peer-tab${isAct ? ' active' : ''}`,
-        role: 'tab',
-        tabindex: '0',
-        'aria-selected': String(isAct),
-        onClick: (ev) => {
-          if (ev.target.closest('.peer-tab-close')) return;
-          peerManager.setActivePeer(s.key);
-          if (!s.entries.length && !s.loading) refreshRemote(s);
-          renderRemotePane();
-        },
-        onKeydown: (ev) => {
-          if (ev.key === 'Enter' || ev.key === ' ') {
-            ev.preventDefault();
-            peerManager.setActivePeer(s.key);
-            renderRemotePane();
-          }
-        },
-      },
-        el('span', { class: 'peer-tab-dot' }),
-        el('span', { class: 'peer-tab-name', title: name }, name),
-        el('button', {
-          type: 'button',
-          class: 'peer-tab-close',
-          title: `Disconnect ${name}`,
-          'aria-label': `Disconnect ${name}`,
-          onClick: (ev) => {
-            ev.stopPropagation();
-            peerManager.disconnectPeer(s.key);
-          },
-        }, icon('x', 11))
-      )
-    );
-  }
-  strip.appendChild(
-    el('button', {
-      type: 'button',
-      class: 'peer-tab-add',
-      title: 'Connect another device',
-      onClick: () => openConnect(),
-    }, icon('plus', 12), 'Add')
-  );
-}
-
-function syncRemoteToolbarControls(session) {
-  const sEl = document.getElementById('remote-search');
-  const sortEl = document.getElementById('remote-sort');
-  const lv = document.getElementById('remote-view-list');
-  const gv = document.getElementById('remote-view-grid');
-  if (!session) return;
-  if (document.activeElement !== sEl) sEl.value = session.search || '';
-  sortEl.value = session.sort || 'name:asc';
-  lv.classList.toggle('active', session.view !== 'grid');
-  gv.classList.toggle('active', session.view === 'grid');
-}
-
-function renderRemotePane() {
-  renderPeerTabs();
-  const session = peerManager.getActiveSession();
-  const connected = Boolean(session && session.transport.isOpen);
-  const info = session?.remoteInfo;
-  const perms = info?.perms || { browse: true, upload: true, delete: false };
-
-  document.getElementById('remote-pane-title').textContent =
-    connected ? (info?.deviceName || session.peerName || 'Remote Peer') : 'Remote Peers';
-
-  const permTag = document.getElementById('remote-perm-tag');
-  if (connected) {
-    permTag.classList.remove('hidden');
-    permTag.textContent = perms.delete ? 'Read / Write / Delete' : perms.upload ? 'Read / Upload' : 'Read-Only';
-  } else {
-    permTag.classList.add('hidden');
-  }
-
-  document.getElementById('remote-toolbar').classList.toggle('hidden', !connected);
-  if (connected) syncRemoteToolbarControls(session);
-
-  const actionsEl = document.getElementById('remote-header-actions');
-  clearEl(actionsEl);
-  if (connected) {
-    if (perms.upload) {
-      actionsEl.appendChild(
-        el('button', {
-          class: 'btn btn-ghost btn-sm',
-          title: 'Create folder on peer',
-          onClick: () => createNewRemoteFolder(session),
-        }, icon('folderPlus', 14))
-      );
-    }
-    actionsEl.appendChild(
-      el('button', {
-        class: 'btn-icon',
-        title: 'Refresh remote shelf',
-        'aria-label': 'Refresh remote files',
-        onClick: () => refreshRemote(session),
-      }, icon('refresh', 14))
-    );
-    actionsEl.appendChild(
-      el('button', {
-        class: 'btn btn-ghost btn-sm',
-        title: 'Disconnect this peer',
-        onClick: () => peerManager.disconnectPeer(session.key),
-      }, icon('unlink', 13))
-    );
-  }
-
-  if (connected) {
-    renderBreadcrumbs(
-      document.getElementById('remote-breadcrumbs'),
-      session.sourceLabel || 'Peer',
-      session.path,
-      (p) => { session.path = p; session.selected.clear(); refreshRemote(session); }
-    );
-  }
-
-  const selBar = document.getElementById('remote-sel-bar');
-  if (connected && session.selected.size > 0) {
-    selBar.classList.remove('hidden');
-    clearEl(selBar);
-    const chosen = session.entries.filter((e) => session.selected.has(e.path));
-    selBar.appendChild(el('span', null, `${chosen.length} selected`));
-    selBar.appendChild(
-      el('div', { class: 'selection-actions' },
-        el('button', {
-          class: 'btn btn-primary btn-sm',
-          onClick: () => pullRemoteEntries(session, chosen, false),
-        }, icon('pull', 12), 'Pull to Vault'),
-        el('button', {
-          class: 'btn btn-secondary btn-sm',
-          onClick: () => pullRemoteEntries(session, chosen, true),
-        }, icon('download', 12), 'Save'),
-        perms.delete ? el('button', {
-          class: 'btn btn-danger-soft btn-sm',
-          onClick: () => deleteRemoteEntries(session, chosen),
-        }, icon('trash', 12)) : null,
-        el('button', {
-          class: 'btn btn-ghost btn-sm',
-          onClick: () => { session.selected.clear(); renderRemotePane(); },
-        }, 'Clear')
-      )
-    );
-  } else {
-    selBar.classList.add('hidden');
-  }
-
-  const disconnectedState = !connected
-    ? el('div', { class: 'empty-state' },
-        el('div', { class: 'empty-icon-wrap' }, icon('swap', 24)),
-        el('h2', null, 'Connect devices'),
-        el('p', null, 'Pair one or multiple devices simultaneously over local Wi-Fi or across tabs — no backend, account, or fees.'),
-        el('div', { class: 'empty-actions' },
-          el('button', {
-            class: 'btn btn-primary',
-            onClick: () => openConnect(),
-          }, icon('link', 15), 'Connect')
-        )
-      )
-    : null;
-
-  const [sortBy, sortDir] = (session?.sort || 'name:asc').split(':');
-  renderExplorerBody(document.getElementById('remote-body'), {
-    paneType: 'remote',
-    entries: session?.entries || [],
-    loading: Boolean(session?.loading),
-    error: session?.error || null,
-    search: session?.search || '',
-    sortBy,
-    sortDir,
-    viewMode: session?.view || 'list',
-    selected: session?.selected || new Set(),
-    canSend: connected,
-    canModify: connected && perms.delete,
-    isDisconnected: !connected,
-    emptyState: disconnectedState,
-    onOpen: (entry) => {
-      if (entry.isDir) {
-        session.path = entry.path;
-        session.selected.clear();
-        refreshRemote(session);
-      } else {
-        openPreviewModal({
-          entry,
-          origin: 'remote',
-          getRemoteSlice: (maxBytes) => session.protocol.fetchRemotePreview(entry.path, maxBytes),
-          canSend: true,
-          devMode: settings.devUnlocked && settings.devMode,
-          onSendOrPull: (e) => pullRemoteEntries(session, [e], false),
-          onToast: showToast,
-        });
-      }
-    },
-    onToggleSelect: (p) => {
-      if (session.selected.has(p)) session.selected.delete(p);
-      else session.selected.add(p);
-      renderRemotePane();
-    },
-    onToggleSelectAll: (paths, sel) => {
-      if (sel) paths.forEach((p) => session.selected.add(p));
-      else paths.forEach((p) => session.selected.delete(p));
-      renderRemotePane();
-    },
-    onPrimaryTransfer: (entry) => pullRemoteEntries(session, [entry], false),
-    onDownload: (entry) => pullRemoteEntries(session, [entry], true),
-    onRename: (entry) => renameRemoteEntry(session, entry),
-    onDelete: (entry) => deleteRemoteEntries(session, [entry]),
-  });
-
-  document.getElementById('remote-footer-left').textContent = connected
-    ? `${session.entries.length} ${session.entries.length === 1 ? 'item' : 'items'}`
-    : 'Not connected';
-  document.getElementById('remote-footer-right').textContent = connected
-    ? (session.transport.mode === 'broadcast' ? 'Same-device link' : (settings.devUnlocked && settings.usePublicStun ? 'Direct P2P (STUN)' : 'Direct LAN'))
-    : 'Offline / LAN';
-}
-
-function updateConnectionUI() {
-  const pill = document.getElementById('btn-status-pill');
-  const txt = document.getElementById('status-text');
-  pill.classList.remove('connected', 'connecting');
-
-  const connected = peerManager.getConnectedSessions();
-  const agg = peerManager.getAggregateState();
-
-  if (connected.length > 1) {
-    pill.classList.add('connected');
-    txt.textContent = `${connected.length} peers connected`;
-  } else if (connected.length === 1) {
-    pill.classList.add('connected');
-    const s = connected[0];
-    const name = s.remoteInfo?.deviceName || s.peerName || 'Peer';
-    const modeLabel = s.transport.mode === 'broadcast' ? 'Tab' : 'LAN';
-    txt.textContent = `${modeLabel} · ${name}`;
-  } else if (agg === 'connecting' || agg === 'gathering' || agg === 'waiting') {
-    pill.classList.add('connecting');
-    txt.textContent =
-      agg === 'gathering' ? 'Preparing invite…' :
-      agg === 'waiting' ? 'Waiting for reply' :
-      'Connecting…';
-  } else {
-    txt.textContent = settings.deviceName;
-  }
-
-  renderLocalPane();
-  renderRemotePane();
-}
-
-/* File Actions */
-async function openLocalFolderPicker() {
-  if (localFolder.supportsNativePicker) {
-    try {
-      await localFolder.openNative();
-      state.localSource = 'folder';
-      state.localPath = '/';
-      state.localSelected.clear();
-      syncSourceTabs();
-      await refreshLocal();
-      showToast(`Opened "${localFolder.rootName}"`, 'ok');
-    } catch (err) {
-      if (err?.name !== 'AbortError') {
-        showToast(err.message || 'Could not open folder', 'warn');
-      }
-    }
-  } else {
-    document.getElementById('hidden-dir-input').click();
-  }
-}
-
-async function createNewLocalFolder() {
-  const name = prompt('New folder name:');
-  if (!name) return;
-  const src = getActiveLocalSource();
-  try {
-    const target = joinPath(state.localPath, sanitizeName(name));
-    await src.adapter.mkdir(target);
-    await refreshLocal();
-    peerManager.notifyLocalChanged(target);
-  } catch (err) {
-    showToast(err.message || 'Could not create folder', 'error');
-  }
-}
-
-async function createNewRemoteFolder(session) {
-  if (!session) return;
-  const name = prompt('New folder name on peer:');
-  if (!name) return;
-  try {
-    await session.protocol.mkdirRemote(session.path, sanitizeName(name));
-    await refreshRemote(session);
-    showToast('Folder created on peer', 'ok');
-  } catch (err) {
-    showToast(err.message || 'Failed to create folder', 'error');
-  }
-}
-
-async function renameLocalEntry(entry) {
-  if (state.localSource === 'folder') {
-    showToast('Rename is supported in Vault.', 'warn');
-    return;
-  }
-  const next = prompt('Rename to:', entry.name);
-  if (!next || next === entry.name) return;
-  try {
-    await vault.rename(entry.path, next);
-    state.localSelected.clear();
-    await refreshLocal();
-    peerManager.notifyLocalChanged(entry.path);
-  } catch (err) {
-    showToast(err.message || 'Rename failed', 'error');
-  }
-}
-
-async function renameRemoteEntry(session, entry) {
-  if (!session) return;
-  const next = prompt('Rename on peer to:', entry.name);
-  if (!next || next === entry.name) return;
-  try {
-    await session.protocol.renameRemote(entry.path, next);
-    session.selected.clear();
-    await refreshRemote(session);
-  } catch (err) {
-    showToast(err.message || 'Rename failed', 'error');
-  }
-}
-
-async function deleteLocalEntries(entries) {
-  if (entries.length === 0) return;
-  const label = entries.length === 1 ? `"${entries[0].name}"` : `${entries.length} items`;
-  if (!confirm(`Delete ${label} from this device?`)) return;
-  const src = getActiveLocalSource();
-  for (const e of entries) {
-    try {
-      await src.adapter.delete(e.path);
-    } catch (err) {
-      showToast(err.message || `Failed to delete ${e.name}`, 'error');
-    }
-  }
-  state.localSelected.clear();
-  await refreshLocal();
-  peerManager.notifyLocalChanged(state.localPath);
-  showToast(`Deleted ${label}`, 'ok');
-}
-
-async function deleteRemoteEntries(session, entries) {
-  if (!session || entries.length === 0) return;
-  const label = entries.length === 1 ? `"${entries[0].name}"` : `${entries.length} items`;
-  if (!confirm(`Delete ${label} from peer?`)) return;
-  for (const e of entries) {
-    try { await session.protocol.deleteRemote(e.path); } catch (err) { showToast(err.message, 'error'); }
-  }
-  session.selected.clear();
-  await refreshRemote(session);
-}
-
-async function addFilesToLocal(fileItems) {
-  const src = getActiveLocalSource();
-  if (!src.writable) {
-    state.localSource = 'vault';
-    state.localPath = '/';
-    syncSourceTabs();
-  }
-  const destAdapter = getActiveLocalSource().adapter;
-  let added = 0;
-  for (const { file, relPath } of fileItems) {
-    try {
-      let target;
-      if (relPath) {
-        const cleanSegs = relPath.split('/').filter((s) => s && s !== '.' && s !== '..').map(sanitizeName);
-        target = normalizePath(state.localPath + '/' + cleanSegs.join('/'));
-      } else {
-        target = joinPath(state.localPath, sanitizeName(file.name));
-      }
-      if (destAdapter === vault) target = await vault.uniquePath(target);
-      await destAdapter.putFile(target, file, { mime: file.type, lastModified: file.lastModified });
-      added++;
-    } catch (err) {
-      showToast(`Failed to add ${file.name}: ${err.message}`, 'error');
-    }
-  }
-  if (added > 0) {
-    await refreshLocal();
-    peerManager.notifyLocalChanged(state.localPath);
-    showToast(`Added ${added} ${added === 1 ? 'file' : 'files'}`, 'ok');
-  }
-}
-
-async function sendLocalEntries(entries, targetSession = peerManager.getActiveSession()) {
-  if (!targetSession || !targetSession.transport.isOpen) {
-    openConnect();
-    return;
-  }
-  const src = getActiveLocalSource();
-  let queued = 0;
-  for (const entry of entries) {
-    try {
-      const tree = await src.adapter.walkRecursive(entry.path);
-      for (const item of tree) {
-        if (item.isDir) continue;
-        const blob = await src.adapter.getFileBlob(item.path);
-        if (!blob) continue;
-        let relPath = null;
-        if (entry.isDir) {
-          const baseParent = parentPath(entry.path);
-          relPath = baseParent === '/' ? item.path.slice(1) : item.path.slice(baseParent.length + 1);
-        }
-        targetSession.protocol.sendBlobToPeer(blob, {
-          name: item.name,
-          mime: item.mime,
-          lastModified: item.lastModified,
-          targetDir: targetSession.path || '/Inbox',
-          relativePath: relPath,
-        }).catch(() => {});
-        queued++;
-      }
-    } catch (err) {
-      showToast(`Failed sending ${entry.name}: ${err.message}`, 'error');
-    }
-  }
-  state.localSelected.clear();
-  renderLocalPane();
-  if (queued > 0) {
-    const pName = targetSession.remoteInfo?.deviceName || targetSession.peerName || 'peer';
-    showToast(`Sending ${queued} ${queued === 1 ? 'file' : 'files'} to ${pName}…`, 'info');
-    if (queued > 1) openTransfersDrawer();
-  }
-}
-
-async function sendLocalEntriesToAll(entries) {
-  const targets = peerManager.getConnectedSessions();
-  if (targets.length === 0) {
-    openConnect();
-    return;
-  }
-  const src = getActiveLocalSource();
-  // Read blobs once and fan out across all connected peer channels efficiently
-  const payloads = [];
-  for (const entry of entries) {
-    try {
-      const tree = await src.adapter.walkRecursive(entry.path);
-      for (const item of tree) {
-        if (item.isDir) continue;
-        const blob = await src.adapter.getFileBlob(item.path);
-        if (!blob) continue;
-        let relPath = null;
-        if (entry.isDir) {
-          const baseParent = parentPath(entry.path);
-          relPath = baseParent === '/' ? item.path.slice(1) : item.path.slice(baseParent.length + 1);
-        }
-        payloads.push({ blob, item, relPath });
-      }
-    } catch (err) {
-      showToast(`Failed reading ${entry.name}: ${err.message}`, 'error');
-    }
-  }
-  for (const s of targets) {
-    for (const { blob, item, relPath } of payloads) {
-      s.protocol.sendBlobToPeer(blob, {
-        name: item.name,
-        mime: item.mime,
-        lastModified: item.lastModified,
-        targetDir: s.path || '/Inbox',
-        relativePath: relPath,
-      }).catch(() => {});
-    }
-  }
-  state.localSelected.clear();
-  renderLocalPane();
-  if (payloads.length > 0) {
-    showToast(`Sending ${payloads.length} ${payloads.length === 1 ? 'file' : 'files'} to ${targets.length} peers…`, 'info');
-    openTransfersDrawer();
-  }
-}
-
-async function sendRawFilesToPeer(fileItems, targetSession = peerManager.getActiveSession()) {
-  if (!targetSession || !targetSession.transport.isOpen) {
-    showToast('Connect a device first to send files directly.', 'warn');
-    return;
-  }
-  for (const { file, relPath } of fileItems) {
-    targetSession.protocol.sendBlobToPeer(file, {
-      name: file.name,
-      mime: file.type,
-      lastModified: file.lastModified,
-      targetDir: targetSession.path || '/Inbox',
-      relativePath: relPath || null,
-    }).catch(() => {});
-  }
-  showToast(`Sending ${fileItems.length} ${fileItems.length === 1 ? 'file' : 'files'}…`, 'info');
-}
-
-async function pullRemoteEntries(session, entries, saveAsDownload = false) {
-  if (!session || !session.transport.isOpen) return;
-  let count = 0;
-  for (const entry of entries) {
-    try {
-      if (entry.isDir) {
-        const res = await session.protocol.walkRemote(entry.path);
-        const baseParent = parentPath(entry.path);
-        for (const item of res.entries || []) {
-          if (item.isDir) continue;
-          const relPath = baseParent === '/' ? item.path.slice(1) : item.path.slice(baseParent.length + 1);
-          await session.protocol.requestPullFile(item.path, {
-            targetDir: state.localSource === 'vault' ? state.localPath : '/Inbox',
-            relativePath: relPath,
-            saveAsDownload,
-          });
-          count++;
-        }
-      } else {
-        await session.protocol.requestPullFile(entry.path, {
-          targetDir: state.localSource === 'vault' ? state.localPath : '/Inbox',
-          saveAsDownload,
-        });
-        count++;
-      }
-    } catch (err) {
-      showToast(`Failed to pull ${entry.name}: ${err.message}`, 'error');
-    }
-  }
-  session.selected.clear();
-  renderRemotePane();
-  if (count > 0) showToast(`Pulling ${count} ${count === 1 ? 'file' : 'files'}…`, 'info');
-}
-
-async function downloadLocalEntries(entries) {
-  const src = getActiveLocalSource();
-  if (entries.length === 1 && !entries[0].isDir) {
-    const blob = await src.adapter.getFileBlob(entries[0].path);
-    if (blob) downloadBlob(blob, entries[0].name);
-    return;
-  }
-  try {
-    showToast('Building ZIP archive…', 'info');
-    const zipEntries = [];
-    for (const entry of entries) {
-      const tree = await src.adapter.walkRecursive(entry.path);
-      const baseParent = parentPath(entry.path);
-      for (const item of tree) {
-        const rel = baseParent === '/' ? item.path.slice(1) : item.path.slice(baseParent.length + 1);
-        if (item.isDir) zipEntries.push({ path: rel, isDir: true, lastModified: item.lastModified });
-        else {
-          const blob = await src.adapter.getFileBlob(item.path);
-          if (blob) zipEntries.push({ path: rel, blob, isDir: false, lastModified: item.lastModified });
-        }
-      }
-    }
-    const zipBlob = await buildZipBlob(zipEntries);
-    const outName = entries.length === 1 ? `${entries[0].name}.zip` : `fero-bundle-${Date.now()}.zip`;
-    downloadBlob(zipBlob, outName);
-    showToast(`Exported ${outName}`, 'ok');
-  } catch (err) {
-    showToast(err.message || 'ZIP export failed', 'error');
-  }
-}
-
-async function exportEntireVaultZip() {
-  const all = await vault.walkRecursive('/');
-  const zipEntries = [];
-  let bytes = 0;
-  for (const item of all) {
-    if (item.path === '/') continue;
-    const rel = item.path.slice(1);
-    if (item.isDir) zipEntries.push({ path: rel, isDir: true, lastModified: item.lastModified });
-    else {
-      const blob = await vault.getFileBlob(item.path);
-      if (blob) {
-        bytes += blob.size;
-        zipEntries.push({ path: rel, blob, isDir: false, lastModified: item.lastModified });
-      }
-    }
-  }
-  if (zipEntries.length === 0) throw new Error('Vault is empty.');
-  const zipBlob = await buildZipBlob(zipEntries);
-  downloadBlob(zipBlob, `fero-vault-${new Date().toISOString().slice(0, 10)}.zip`);
-  return { count: zipEntries.filter((e) => !e.isDir).length, bytes };
-}
-
-async function shareLocalEntries(entries) {
-  if (!navigator.share) return;
-  const src = getActiveLocalSource();
-  const files = [];
-  for (const e of entries) {
-    if (e.isDir) continue;
-    const blob = await src.adapter.getFileBlob(e.path);
-    if (blob) files.push(new File([blob], e.name, { type: e.mime || blob.type }));
-  }
-  if (files.length === 0) {
-    showToast('Select individual files to use OS Share.', 'warn');
-    return;
-  }
-  if (navigator.canShare && !navigator.canShare({ files })) {
-    showToast('Your browser cannot share these file types via Share Sheet.', 'warn');
-    return;
-  }
-  navigator.share({ files, title: 'Fero Files' }).catch(() => {});
-}
-
-/* Modals & Drawers */
-function openConnect(prefillOffer = '') {
-  openConnectModal({
-    peerManager,
-    prefillOffer,
-    getSettings: () => settings,
-    onExportVaultZip: exportEntireVaultZip,
-    onToast: showToast,
-  });
-}
-
-let drawerBackdropEl = null;
 function openTransfersDrawer() {
   if (drawerBackdropEl) return;
   const body = el('div', { class: 'modal-body' });
-  state.transfersBodyEl = body;
-  state.transfersDrawerOpen = true;
-  renderTransfersList(body, peerManager.getAllTransfers(), transferHandlers);
-
+  state.drawerBodyEl = body;
+  state.drawerOpen = true;
+  renderTransfersList(body, getTransfersSorted(), {
+    onOpenFolder: () => { if (IS_NATIVE) invoke('open_share_folder').catch(() => {}); },
+  });
   drawerBackdropEl = el('div', {
     class: 'drawer-backdrop',
     onClick: (ev) => { if (ev.target === drawerBackdropEl) closeTransfersDrawer(); },
@@ -1122,8 +158,14 @@ function openTransfersDrawer() {
         el('div', { class: 'row-inline' },
           el('button', {
             class: 'btn btn-ghost btn-sm',
-            onClick: () => peerManager.clearCompletedTransfers(),
-          }, 'Clear finished'),
+            onClick: () => {
+              for (const [id, t] of state.transfers.entries()) {
+                if (t.status !== 'active') state.transfers.delete(id);
+              }
+              renderTransfersList(body, getTransfersSorted(), {});
+              updateTransferBadges();
+            },
+          }, 'Clear'),
           el('button', { class: 'btn-icon', 'aria-label': 'Close transfers', onClick: closeTransfersDrawer }, icon('x', 18))
         )
       ),
@@ -1137,24 +179,996 @@ function closeTransfersDrawer() {
   if (!drawerBackdropEl) return;
   drawerBackdropEl.remove();
   drawerBackdropEl = null;
-  state.transfersBodyEl = null;
-  state.transfersDrawerOpen = false;
+  state.drawerBodyEl = null;
+  state.drawerOpen = false;
 }
 
-function openSettingsModal() {
-  const close = () => { backdrop.remove(); document.removeEventListener('keydown', onKey); };
+/* Upload arbitrary OS-picked File objects directly to a peer's /api/upload via XHR (with live progress!) */
+function uploadBrowserFileToUrl(baseUrl, peerName, file, targetDir = '/') {
+  return new Promise((resolve, reject) => {
+    const cleanBase = baseUrl ? baseUrl.replace(/\/$/, '') : '';
+    const qs = new URLSearchParams({
+      dir: targetDir,
+      name: file.name,
+      from: state.deviceName || 'Browser Guest',
+    });
+    const txId = `xhr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const createdAt = Date.now();
+    const started = performance.now();
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${cleanBase}/api/upload?${qs.toString()}`);
+    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+
+    upsertTransfer({
+      id: txId, dir: 'up', peerName, name: file.name, size: file.size,
+      transferred: 0, status: 'active', speedBps: 0, createdAt,
+    });
+
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable) return;
+      const elapsed = Math.max(0.05, (performance.now() - started) / 1000);
+      upsertTransfer({
+        id: txId, transferred: ev.loaded, size: ev.total,
+        speedBps: ev.loaded / elapsed, status: 'active',
+      });
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        const elapsed = Math.max(0.05, (performance.now() - started) / 1000);
+        let parsed = {};
+        try { parsed = JSON.parse(xhr.responseText || '{}'); } catch { /* noop */ }
+        upsertTransfer({
+          id: txId, transferred: file.size, size: file.size,
+          speedBps: file.size / elapsed, status: 'done',
+          sha256: parsed.sha256 || null, savedPath: parsed.path || null,
+        });
+        resolve(parsed);
+      } else {
+        let msg = `HTTP ${xhr.status}`;
+        try { msg = JSON.parse(xhr.responseText)?.error || msg; } catch { /* noop */ }
+        upsertTransfer({ id: txId, status: 'failed', error: msg, speedBps: 0 });
+        reject(new Error(msg));
+      }
+    };
+
+    xhr.onerror = () => {
+      upsertTransfer({ id: txId, status: 'failed', error: 'Connection failed', speedBps: 0 });
+      reject(new Error('Connection failed'));
+    };
+
+    xhr.send(file);
+  });
+}
+
+/* Native Peer Discovery Helpers */
+function getNearbyPeers() {
+  const merged = new Map();
+  for (const p of state.scanPeers.values()) merged.set(p.id, p);
+  for (const p of state.mdnsPeers.values()) merged.set(p.id, p);
+  for (const p of state.connectedPeers.values()) {
+    if (!merged.has(p.id)) merged.set(p.id, { ...p, source: 'connected' });
+  }
+  return Array.from(merged.values())
+    .filter((p) => p.id !== state.deviceId)
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function runLanScan(quiet = false) {
+  if (!IS_NATIVE || state.scanning) return;
+  state.scanning = true;
+  updateStatusPill();
+  try {
+    const found = await invoke('scan_lan_peers');
+    state.scanPeers.clear();
+    for (const p of found || []) state.scanPeers.set(p.id, p);
+    logger.info('lan', `Subnet scan finished (${state.scanPeers.size} found)`);
+    if (!quiet) {
+      showToast(state.scanPeers.size ? `Found ${state.scanPeers.size} nearby` : 'No other Fero apps found on Wi-Fi yet', 'info');
+    }
+  } catch (err) {
+    logger.warn('lan', 'Subnet scan failed', err);
+  } finally {
+    state.scanning = false;
+    updateStatusPill();
+    if (state.tab === 'home') renderHome();
+  }
+}
+
+async function connectToPeer(peerOrUrl, openFilesAfter = true) {
+  const url = typeof peerOrUrl === 'string' ? normalizePeerUrl(peerOrUrl) : peerOrUrl.url;
+  try {
+    const info = await invoke('connect_peer', { url });
+    const pid = info.id || url;
+    const peer = {
+      id: pid,
+      name: info.name || (typeof peerOrUrl === 'object' ? peerOrUrl.name : 'Fero Device'),
+      os: info.os || 'Device',
+      url: info.lanUrl || url,
+      perms: info.perms || { browse: true, upload: true, delete: false },
+      path: '/',
+      entries: [],
+      loading: false,
+      error: null,
+      selected: new Set(),
+    };
+    state.connectedPeers.set(pid, peer);
+    logger.info('lan', `Connected to ${peer.name} (${peer.url})`);
+    updateStatusPill();
+
+    // If user picked files first ("Xender Send first"), send immediately on tap!
+    if (state.pendingSendFiles.length > 0) {
+      const files = state.pendingSendFiles.slice();
+      state.pendingSendFiles = [];
+      await sendPickedFilesToTargets(files, [peer]);
+      return;
+    }
+
+    showToast(`Connected to ${peer.name}`, 'ok');
+    if (openFilesAfter) {
+      state.activeFileTarget = pid;
+      switchTab('files');
+      await refreshPeerFiles(peer);
+    } else {
+      renderCurrent();
+    }
+  } catch (err) {
+    showToast(err?.message || String(err) || 'Could not connect to device', 'warn');
+  }
+}
+
+function disconnectPeer(peerId) {
+  state.connectedPeers.delete(peerId);
+  if (state.activeFileTarget === peerId) {
+    const rest = Array.from(state.connectedPeers.keys());
+    state.activeFileTarget = rest[0] || 'local';
+  }
+  updateStatusPill();
+  renderCurrent();
+}
+
+function normalizePeerUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) throw new Error('Enter an IP address (e.g. 192.168.1.42:4183)');
+  const withScheme = /^https?:\/\//i.test(s) ? s : `http://${s}`;
+  const u = new URL(withScheme);
+  if (!u.port) u.port = '4183';
+  return `${u.protocol}//${u.host}/`;
+}
+
+async function sendPickedFilesToTargets(files, targets) {
+  if (!files.length || !targets.length) return;
+  openTransfersDrawer();
+  let okCount = 0;
+  await Promise.all(
+    targets.flatMap((peer) =>
+      files.map((file) =>
+        uploadBrowserFileToUrl(peer.url, peer.name, file, peer.path || '/')
+          .then(() => { okCount++; })
+          .catch((err) => showToast(`Failed ${file.name} → ${peer.name}: ${err.message}`, 'error'))
+      )
+    )
+  );
+  if (okCount > 0) showToast(`Sent ${okCount} ${okCount === 1 ? 'file' : 'files'}`, 'ok');
+  renderCurrent();
+}
+
+/* Native Local & Remote Files */
+async function refreshLocalFiles() {
+  if (!IS_NATIVE) return;
+  state.localLoading = true;
+  state.localError = null;
+  if (state.tab === 'files' && state.activeFileTarget === 'local') renderFiles();
+  try {
+    state.localEntries = await invoke('list_local_files', { path: state.localPath });
+  } catch (err) {
+    state.localError = String(err);
+    state.localEntries = [];
+  } finally {
+    state.localLoading = false;
+    if (state.tab === 'files' && state.activeFileTarget === 'local') renderFiles();
+  }
+}
+
+async function refreshPeerFiles(peer) {
+  if (!peer) return;
+  peer.loading = true;
+  peer.error = null;
+  if (state.tab === 'files' && state.activeFileTarget === peer.id) renderFiles();
+  try {
+    const res = await invoke('list_peer_files', { peerUrl: peer.url, path: peer.path || '/' });
+    peer.entries = res.entries || [];
+    if (res.perms) peer.perms = res.perms;
+  } catch (err) {
+    peer.error = String(err);
+    peer.entries = [];
+  } finally {
+    peer.loading = false;
+    if (state.tab === 'files' && state.activeFileTarget === peer.id) renderFiles();
+  }
+}
+
+/* Status Pill & Nav */
+function updateStatusPill() {
+  const pill = document.getElementById('btn-status-pill');
+  const txt = document.getElementById('status-text');
+  pill.classList.remove('connected', 'scanning');
+
+  if (IS_GUEST) {
+    pill.classList.add('connected');
+    txt.textContent = GUEST_HOST_NAME;
+    return;
+  }
+  if (!IS_NATIVE) {
+    txt.textContent = 'Desktop & Android';
+    return;
+  }
+  const conn = state.connectedPeers.size;
+  const guests = state.guestPeers.length;
+  if (conn > 0) {
+    pill.classList.add('connected');
+    txt.textContent = `${conn} ${conn === 1 ? 'device' : 'devices'} connected`;
+  } else if (guests > 0) {
+    pill.classList.add('connected');
+    txt.textContent = `${guests} browser ${guests === 1 ? 'guest' : 'guests'}`;
+  } else if (state.scanning) {
+    pill.classList.add('scanning');
+    txt.textContent = 'Scanning Wi-Fi…';
+  } else if (state.lanInfo?.ip && state.lanInfo.ip !== '127.0.0.1') {
+    txt.textContent = state.lanInfo.ip;
+  } else {
+    txt.textContent = 'Local Wi-Fi';
+  }
+}
+
+function switchTab(nextTab) {
+  state.tab = nextTab;
+  document.getElementById('nav-home').classList.toggle('active', nextTab === 'home');
+  document.getElementById('nav-files').classList.toggle('active', nextTab === 'files');
+  document.getElementById('mnav-home').classList.toggle('active', nextTab === 'home');
+  document.getElementById('mnav-files').classList.toggle('active', nextTab === 'files');
+  if (nextTab === 'files') {
+    if (state.activeFileTarget === 'local') refreshLocalFiles();
+    else refreshPeerFiles(state.connectedPeers.get(state.activeFileTarget));
+  }
+  renderCurrent();
+}
+
+function renderCurrent() {
+  if (IS_GUEST) {
+    renderGuestView();
+    return;
+  }
+  if (!IS_NATIVE) {
+    renderDownloadLanding();
+    return;
+  }
+  if (state.tab === 'home') renderHome();
+  else renderFiles();
+}
+
+/* ===========================
+   VIEW 1: NATIVE HOME (Xender-simple)
+   =========================== */
+function renderHome() {
+  const stage = document.getElementById('main-stage');
+  clearEl(stage);
+
+  const nearby = getNearbyPeers();
+  const lanUrl = state.lanInfo?.lanUrl || '';
+  const connectedCount = state.connectedPeers.size;
+
+  const qrBox = el('div', { class: 'web-join-qr' });
+  if (lanUrl) {
+    const qr = createQrSvgElement(lanUrl, 1);
+    if (qr) qrBox.appendChild(qr.svg);
+  } else {
+    qrBox.appendChild(el('span', { class: 'hint' }, 'Starting…'));
+  }
+
+  const wrap = el('div', { class: 'home-wrap' },
+    // Identity strip
+    el('div', { class: 'identity-hero' },
+      el('div', { class: 'identity-hero-left' },
+        el('div', { class: 'device-avatar', style: { background: deviceColor(state.deviceId) } }, deviceInitials(state.deviceName)),
+        el('div', { style: { minWidth: 0 } },
+          el('div', { class: 'identity-hero-name' }, state.deviceName),
+          el('div', { class: 'identity-hero-sub' }, `${state.os} · Saving to ${state.shareDirName}`)
+        )
+      ),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-secondary btn-sm',
+        onClick: openManualIpModal,
+      }, icon('plus', 13), 'Add IP')
+    ),
+
+    // Pending send bar (when user picked files before picking a peer)
+    state.pendingSendFiles.length > 0 ? el('div', { class: 'callout info row-between' },
+      el('span', null, `${state.pendingSendFiles.length} ${state.pendingSendFiles.length === 1 ? 'file' : 'files'} ready — tap any device below to send`),
+      el('button', {
+        class: 'btn btn-ghost btn-sm',
+        onClick: () => { state.pendingSendFiles = []; renderHome(); },
+      }, 'Cancel')
+    ) : null,
+
+    // Giant Xender-style Send / Receive Buttons
+    el('div', { class: 'hero-actions' },
+      el('button', {
+        type: 'button',
+        class: 'hero-card primary',
+        onClick: () => document.getElementById('picker-send-files').click(),
+      },
+        el('div', { class: 'hero-card-icon' }, icon('upload', 22)),
+        el('div', null,
+          el('div', { class: 'hero-card-title' }, 'Send'),
+          el('div', { class: 'hero-card-desc' }, connectedCount > 1 ? `Stream to ${connectedCount} devices` : 'Pick photos, videos & files')
+        )
+      ),
+      el('button', {
+        type: 'button',
+        class: 'hero-card',
+        onClick: () => openReceiveQrModal(),
+      },
+        el('div', { class: 'hero-card-icon' }, icon('qr', 22)),
+        el('div', null,
+          el('div', { class: 'hero-card-title' }, 'Receive'),
+          el('div', { class: 'hero-card-desc' }, 'Show QR for any device')
+        )
+      )
+    ),
+
+    // Live Nearby Devices Radar
+    el('div', { class: 'radar-card' },
+      el('div', { class: 'radar-head' },
+        el('div', { class: 'radar-title' },
+          el('span', { class: 'radar-pulse' }),
+          el('span', null, `Nearby Devices (${nearby.length})`)
+        ),
+        el('div', { class: 'row-inline' },
+          connectedCount >= 2 ? el('button', {
+            type: 'button',
+            class: 'btn btn-primary btn-sm',
+            onClick: () => { document.getElementById('picker-send-files').click(); },
+          }, `Send to all (${connectedCount})`) : null,
+          el('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm',
+            disabled: state.scanning,
+            onClick: () => runLanScan(false),
+          }, icon('refresh', 12), state.scanning ? 'Scanning…' : 'Scan')
+        )
+      ),
+      nearby.length > 0
+        ? el('div', { class: 'radar-grid' },
+            nearby.map((p) => {
+              const isConn = state.connectedPeers.has(p.id);
+              return el('button', {
+                type: 'button',
+                class: `radar-peer${isConn ? ' connected' : ''}`,
+                onClick: () => {
+                  if (isConn && state.pendingSendFiles.length === 0) {
+                    state.activeFileTarget = p.id;
+                    switchTab('files');
+                  } else {
+                    connectToPeer(p, true);
+                  }
+                },
+              },
+                el('div', { class: 'radar-avatar', style: { background: deviceColor(p.id) } }, deviceInitials(p.name)),
+                el('div', { class: 'radar-peer-name' }, p.name),
+                el('div', { class: 'radar-peer-meta' }, isConn ? `Connected · Tap to browse` : `${p.os || 'Device'} · Tap to connect`)
+              );
+            })
+          )
+        : el('div', { class: 'radar-empty' },
+            el('div', null, 'Open Fero on another phone or PC on the same Wi-Fi, and it will appear here automatically.'),
+            el('div', { class: 'hint' }, 'No app on the other device? Share the QR code below.')
+          )
+    ),
+
+    // Browser Guest Join Card (Xender's "no app needed" link)
+    el('div', { class: 'web-join-card' },
+      qrBox,
+      el('div', { class: 'web-join-info' },
+        el('strong', { style: { fontSize: 'var(--text-sm)' } }, 'Other device doesn\'t have Fero?'),
+        el('span', { class: 'hint' }, 'Scan this QR or open the address below in any browser on the same Wi-Fi — send & receive files with zero install.'),
+        el('div', { class: 'row-inline', style: { flexWrap: 'nowrap', width: '100%' } },
+          el('div', { class: 'web-join-url', style: { flex: 1 } }, lanUrl || 'Starting local Wi-Fi server…'),
+          lanUrl ? el('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm',
+            onClick: async () => { await copyText(lanUrl); showToast('Link copied', 'ok'); },
+          }, icon('copy', 12), 'Copy') : null
+        )
+      )
+    )
+  );
+
+  stage.appendChild(wrap);
+}
+
+function openReceiveQrModal() {
+  const lanUrl = state.lanInfo?.lanUrl || '';
+  const close = () => { bd.remove(); document.removeEventListener('keydown', onKey); };
   const onKey = (ev) => { if (ev.key === 'Escape') close(); };
   document.addEventListener('keydown', onKey);
 
-  const nameInput = el('input', { type: 'text', class: 'input', value: settings.deviceName, maxlength: 48 });
+  const qrBox = el('div', { class: 'qr-box qr-box-lg' });
+  if (lanUrl) {
+    const qr = createQrSvgElement(lanUrl, 2);
+    if (qr) qrBox.appendChild(qr.svg);
+  } else {
+    qrBox.appendChild(el('span', { class: 'hint' }, 'Local server starting…'));
+  }
+
+  const bd = el('div', { class: 'modal-backdrop', onClick: (ev) => { if (ev.target === bd) close(); } },
+    el('div', { class: 'modal-dialog narrow', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Receive files' },
+      el('div', { class: 'modal-header' },
+        el('h2', { class: 'modal-title' }, 'Receive'),
+        el('button', { class: 'btn-icon', 'aria-label': 'Close', onClick: close }, icon('x', 18))
+      ),
+      el('div', { class: 'modal-body', style: { alignItems: 'center', textAlign: 'center' } },
+        qrBox,
+        el('div', { class: 'web-join-url', style: { width: '100%' } }, lanUrl || 'Starting…'),
+        el('p', { class: 'hint', style: { margin: 0 } },
+          `Scan with any phone camera or open in a browser on the same Wi-Fi. Incoming files save straight into "${state.shareDirName}".`
+        ),
+        lanUrl ? el('button', {
+          class: 'btn btn-primary btn-sm',
+          onClick: async () => { await copyText(lanUrl); showToast('Link copied', 'ok'); },
+        }, icon('copy', 13), 'Copy address') : null
+      )
+    )
+  );
+  document.body.appendChild(bd);
+}
+
+function openManualIpModal() {
+  const close = () => { bd.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = (ev) => { if (ev.key === 'Escape') close(); };
+  document.addEventListener('keydown', onKey);
+
+  const inp = el('input', {
+    type: 'text',
+    class: 'input mono',
+    placeholder: state.lanInfo?.ip ? `${state.lanInfo.ip.split('.').slice(0, 3).join('.')}.` : '192.168.1.42:4183',
+  });
+
+  const submit = async () => {
+    try {
+      const url = normalizePeerUrl(inp.value);
+      close();
+      await connectToPeer(url, true);
+    } catch (err) {
+      showToast(err.message || 'Invalid address', 'warn');
+    }
+  };
+  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+
+  const bd = el('div', { class: 'modal-backdrop', onClick: (ev) => { if (ev.target === bd) close(); } },
+    el('div', { class: 'modal-dialog narrow', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Connect by IP' },
+      el('div', { class: 'modal-header' },
+        el('h2', { class: 'modal-title' }, 'Connect by IP'),
+        el('button', { class: 'btn-icon', 'aria-label': 'Close', onClick: close }, icon('x', 18))
+      ),
+      el('div', { class: 'modal-body' },
+        el('p', { class: 'hint', style: { margin: 0 } }, 'Enter the address shown on the other Fero app (for Wi-Fi networks that block discovery).'),
+        inp
+      ),
+      el('div', { class: 'modal-footer' },
+        el('button', { class: 'btn btn-ghost btn-sm', onClick: close }, 'Cancel'),
+        el('button', { class: 'btn btn-primary btn-sm', onClick: submit }, 'Connect')
+      )
+    )
+  );
+  document.body.appendChild(bd);
+  setTimeout(() => inp.focus(), 50);
+}
+
+/* ===========================
+   VIEW 2: NATIVE FILES EXPLORER (Multi-peer tabs!)
+   =========================== */
+function renderFiles() {
+  const stage = document.getElementById('main-stage');
+  clearEl(stage);
+
+  const peers = Array.from(state.connectedPeers.values());
+  const isLocal = state.activeFileTarget === 'local' || !state.connectedPeers.has(state.activeFileTarget);
+  const peer = isLocal ? null : state.connectedPeers.get(state.activeFileTarget);
+  if (isLocal) state.activeFileTarget = 'local';
+
+  // Top peer switcher tabs
+  const tabsBar = el('div', { class: 'peer-tabs-bar', role: 'tablist' },
+    el('button', {
+      type: 'button',
+      class: `peer-pill${isLocal ? ' active' : ''}`,
+      onClick: () => { state.activeFileTarget = 'local'; refreshLocalFiles(); renderFiles(); },
+    }, icon('hardDrive', 13), 'This Device'),
+    ...peers.map((p) =>
+      el('div', {
+        class: `peer-pill${!isLocal && peer?.id === p.id ? ' active' : ''}`,
+        onClick: (ev) => {
+          if (ev.target.closest('.peer-pill-close')) return;
+          state.activeFileTarget = p.id;
+          if (!p.entries.length) refreshPeerFiles(p);
+          renderFiles();
+        },
+      },
+        el('span', { class: 'peer-tab-dot', style: { width: '6px', height: '6px', borderRadius: '50%', background: 'var(--ok)' } }),
+        el('span', null, p.name),
+        el('button', {
+          type: 'button',
+          class: 'peer-pill-close',
+          title: `Disconnect ${p.name}`,
+          onClick: (ev) => { ev.stopPropagation(); disconnectPeer(p.id); },
+        }, icon('x', 11))
+      )
+    ),
+    el('button', {
+      type: 'button',
+      class: 'peer-pill',
+      onClick: () => switchTab('home'),
+    }, icon('plus', 13), 'Add device')
+  );
+
+  const curPath = isLocal ? state.localPath : (peer.path || '/');
+  const rawEntries = isLocal ? state.localEntries : (peer.entries || []);
+  const loading = isLocal ? state.localLoading : peer.loading;
+  const error = isLocal ? state.localError : peer.error;
+  const selected = isLocal ? state.localSelected : peer.selected;
+  const perms = isLocal ? { browse: true, upload: true, delete: true } : peer.perms;
+
+  const q = state.searchQuery.trim().toLowerCase();
+  const entries = q ? rawEntries.filter((e) => e.name.toLowerCase().includes(q)) : rawEntries;
+
+  // Breadcrumbs
+  const crumbs = el('nav', { class: 'breadcrumbs' });
+  const rootLabel = isLocal ? (state.shareDirName || 'Fero') : peer.name;
+  const parts = curPath.split('/').filter(Boolean);
+  crumbs.appendChild(el('button', {
+    class: `crumb-btn${parts.length === 0 ? ' current' : ''}`,
+    onClick: () => {
+      if (isLocal) { state.localPath = '/'; state.localSelected.clear(); refreshLocalFiles(); }
+      else { peer.path = '/'; peer.selected.clear(); refreshPeerFiles(peer); }
+    },
+  }, rootLabel));
+  let acc = '';
+  parts.forEach((seg, i) => {
+    acc += '/' + seg;
+    const target = acc;
+    crumbs.appendChild(el('span', { class: 'hint' }, '/'));
+    crumbs.appendChild(el('button', {
+      class: `crumb-btn${i === parts.length - 1 ? ' current' : ''}`,
+      onClick: () => {
+        if (isLocal) { state.localPath = target; state.localSelected.clear(); refreshLocalFiles(); }
+        else { peer.path = target; peer.selected.clear(); refreshPeerFiles(peer); }
+      },
+    }, seg));
+  });
+
+  // Toolbar actions
+  const barActions = el('div', { class: 'row-inline', style: { gap: '6px' } },
+    el('input', {
+      type: 'search',
+      class: 'input',
+      style: { width: '140px', padding: '5px 8px', fontSize: 'var(--text-xs)' },
+      placeholder: 'Filter…',
+      value: state.searchQuery,
+      onInput: (ev) => { state.searchQuery = ev.target.value; renderFiles(); },
+    }),
+    isLocal && isTauriDesktop() ? el('button', {
+      class: 'btn btn-ghost btn-sm',
+      title: 'Open folder on disk',
+      onClick: () => invoke('open_share_folder').catch(() => {}),
+    }, icon('folder', 13), 'Open') : null,
+    perms.upload ? el('button', {
+      class: 'btn btn-ghost btn-sm',
+      title: 'New folder',
+      onClick: async () => {
+        const name = prompt('New folder name:');
+        if (!name) return;
+        try {
+          if (isLocal) { await invoke('mkdir_local', { path: state.localPath, name }); await refreshLocalFiles(); }
+          else { await invoke('mkdir_peer', { peerUrl: peer.url, path: peer.path || '/', name }); await refreshPeerFiles(peer); }
+        } catch (err) { showToast(String(err), 'error'); }
+      },
+    }, icon('folderPlus', 14)) : null,
+    isLocal && peers.length > 0 ? el('button', {
+      class: 'btn btn-primary btn-sm',
+      onClick: () => document.getElementById('picker-send-files').click(),
+    }, icon('upload', 13), 'Send') : null,
+    el('button', {
+      class: 'btn-icon',
+      title: 'Refresh',
+      onClick: () => (isLocal ? refreshLocalFiles() : refreshPeerFiles(peer)),
+    }, icon('refresh', 14))
+  );
+
+  // Selection action bar
+  let selBar = null;
+  if (selected.size > 0) {
+    const chosen = rawEntries.filter((e) => selected.has(e.path));
+    const chosenFiles = chosen.filter((e) => !e.isDir).map((e) => e.path);
+    selBar = el('div', { class: 'selection-strip' },
+      el('span', null, `${chosen.length} selected`),
+      el('div', { class: 'row-inline', style: { gap: '4px' } },
+        isLocal && peers.length > 0 && chosenFiles.length > 0 ? el('button', {
+          class: 'btn btn-primary btn-sm',
+          onClick: async () => {
+            openTransfersDrawer();
+            const target = peers[0];
+            await invoke('send_local_files', {
+              paths: chosenFiles,
+              targets: [{ url: target.url, name: target.name }],
+              targetDir: target.path || '/',
+            });
+            selected.clear();
+            renderFiles();
+          },
+        }, icon('send', 12), `Send to ${peers[0].name.split(' ')[0]}`) : null,
+        isLocal && peers.length >= 2 && chosenFiles.length > 0 ? el('button', {
+          class: 'btn btn-secondary btn-sm',
+          onClick: async () => {
+            openTransfersDrawer();
+            await invoke('send_local_files', {
+              paths: chosenFiles,
+              targets: peers.map((p) => ({ url: p.url, name: p.name })),
+              targetDir: '/',
+            });
+            selected.clear();
+            renderFiles();
+          },
+        }, icon('swap', 12), `Send to all (${peers.length})`) : null,
+        !isLocal && chosenFiles.length > 0 ? el('button', {
+          class: 'btn btn-primary btn-sm',
+          onClick: async () => {
+            openTransfersDrawer();
+            await invoke('pull_peer_files', {
+              peerUrl: peer.url,
+              peerName: peer.name,
+              paths: chosenFiles,
+              localDir: state.localPath || '/',
+            });
+            selected.clear();
+            renderFiles();
+          },
+        }, icon('download', 12), `Save to ${state.shareDirName}`) : null,
+        perms.delete ? el('button', {
+          class: 'btn btn-danger-soft btn-sm',
+          onClick: async () => {
+            if (!confirm(`Delete ${chosen.length} item(s)?`)) return;
+            for (const c of chosen) {
+              try {
+                if (isLocal) await invoke('delete_local', { path: c.path });
+                else await invoke('delete_peer', { peerUrl: peer.url, path: c.path });
+              } catch (err) { showToast(String(err), 'error'); }
+            }
+            selected.clear();
+            if (isLocal) await refreshLocalFiles();
+            else await refreshPeerFiles(peer);
+          },
+        }, icon('trash', 12)) : null,
+        el('button', {
+          class: 'btn btn-ghost btn-sm',
+          onClick: () => { selected.clear(); renderFiles(); },
+        }, 'Clear')
+      )
+    );
+  }
+
+  // List body
+  const listEl = el('div', { class: 'explorer-list' });
+  if (loading) {
+    listEl.appendChild(el('div', { class: 'radar-empty' }, 'Loading…'));
+  } else if (error) {
+    listEl.appendChild(el('div', { class: 'radar-empty' }, error));
+  } else if (entries.length === 0) {
+    listEl.appendChild(el('div', { class: 'radar-empty' },
+      isLocal ? `No files yet in ${state.shareDirName}. Received files appear here.` : 'This folder is empty.'
+    ));
+  } else {
+    for (const item of entries) {
+      const kind = item.isDir ? 'dir' : fileKind(item.name, item.mime);
+      listEl.appendChild(
+        el('div', {
+          class: `f-row${selected.has(item.path) ? ' selected' : ''}`,
+          onClick: (ev) => {
+            if (ev.target.closest('input, button')) return;
+            if (item.isDir) {
+              if (isLocal) { state.localPath = item.path; state.localSelected.clear(); refreshLocalFiles(); }
+              else { peer.path = item.path; peer.selected.clear(); refreshPeerFiles(peer); }
+            } else if (!isLocal) {
+              openRemotePreview(peer.url, item);
+            } else if (selected.has(item.path)) {
+              selected.delete(item.path);
+              renderFiles();
+            } else {
+              selected.add(item.path);
+              renderFiles();
+            }
+          },
+        },
+          el('input', {
+            type: 'checkbox',
+            class: 'row-check',
+            checked: selected.has(item.path),
+            onChange: () => {
+              if (selected.has(item.path)) selected.delete(item.path);
+              else selected.add(item.path);
+              renderFiles();
+            },
+          }),
+          el('div', { class: `f-icon${item.isDir ? ' dir' : ''}` }, icon(iconForKind(kind), 16)),
+          el('div', { class: 'f-info' },
+            el('div', { class: 'f-name', title: item.name }, item.name),
+            el('div', { class: 'f-meta' }, item.isDir ? 'Folder' : formatBytes(item.size))
+          ),
+          el('div', { class: 'f-acts' },
+            !item.isDir && isLocal && peers.length > 0 ? el('button', {
+              class: 'btn-icon',
+              title: `Send to ${peers[0].name}`,
+              onClick: async () => {
+                openTransfersDrawer();
+                await invoke('send_local_files', {
+                  paths: [item.path],
+                  targets: [{ url: peers[0].url, name: peers[0].name }],
+                  targetDir: peers[0].path || '/',
+                });
+              },
+            }, icon('send', 14)) : null,
+            !item.isDir && !isLocal ? el('button', {
+              class: 'btn-icon',
+              title: `Save to ${state.shareDirName}`,
+              onClick: async () => {
+                openTransfersDrawer();
+                await invoke('pull_peer_files', {
+                  peerUrl: peer.url, peerName: peer.name,
+                  paths: [item.path], localDir: state.localPath || '/',
+                });
+              },
+            }, icon('download', 14)) : null,
+            perms.delete ? el('button', {
+              class: 'btn-icon',
+              title: 'Rename',
+              onClick: async () => {
+                const next = prompt('Rename to:', item.name);
+                if (!next || next === item.name) return;
+                try {
+                  if (isLocal) { await invoke('rename_local', { path: item.path, newName: next }); await refreshLocalFiles(); }
+                  else { await invoke('rename_peer', { peerUrl: peer.url, path: item.path, newName: next }); await refreshPeerFiles(peer); }
+                } catch (err) { showToast(String(err), 'error'); }
+              },
+            }, icon('edit', 13)) : null
+          )
+        )
+      );
+    }
+  }
+
+  stage.appendChild(
+    el('div', { class: 'files-shell' },
+      tabsBar,
+      el('div', { class: 'explorer-card' },
+        el('div', { class: 'explorer-bar' }, crumbs, barActions),
+        selBar,
+        listEl
+      )
+    )
+  );
+}
+
+/* ===========================
+   VIEW 3: ZERO-INSTALL WEB GUEST MODE
+   (When a phone/PC without Fero opens http://<host-ip>:4183/)
+   =========================== */
+let guestEventSource = null;
+async function initGuestMode() {
+  document.getElementById('nav-home').classList.add('hidden');
+  document.getElementById('nav-files').classList.add('hidden');
+  document.getElementById('btn-settings').classList.add('hidden');
+  document.getElementById('mobile-nav').classList.add('hidden');
+  updateStatusPill();
+
+  try {
+    const info = await fetch('./api/info').then((r) => r.json());
+    state.perms = info.perms || state.perms;
+    state.shareDirName = info.shareDirName || 'Fero';
+    state.lanInfo = { lanUrl: info.lanUrl, ip: '' };
+  } catch { /* noop */ }
+
+  await refreshGuestFiles();
+  if (typeof EventSource !== 'undefined' && !guestEventSource) {
+    guestEventSource = new EventSource('./api/events?name=Browser%20Guest');
+    guestEventSource.addEventListener('files-changed', () => refreshGuestFiles());
+  }
+}
+
+async function refreshGuestFiles() {
+  state.localLoading = true;
+  state.localError = null;
+  renderGuestView();
+  try {
+    const res = await fetch(`./api/files?path=${encodeURIComponent(state.localPath)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    state.localEntries = data.entries || [];
+    if (data.perms) state.perms = data.perms;
+  } catch (err) {
+    state.localError = err.message;
+    state.localEntries = [];
+  } finally {
+    state.localLoading = false;
+    renderGuestView();
+  }
+}
+
+function renderGuestView() {
+  const stage = document.getElementById('main-stage');
+  clearEl(stage);
+
+  const listEl = el('div', { class: 'explorer-list' });
+  if (state.localLoading) {
+    listEl.appendChild(el('div', { class: 'radar-empty' }, 'Loading files…'));
+  } else if (state.localError) {
+    listEl.appendChild(el('div', { class: 'radar-empty' }, state.localError));
+  } else if (state.localEntries.length === 0) {
+    listEl.appendChild(el('div', { class: 'radar-empty' }, 'No shared files yet. Send a file above!'));
+  } else {
+    for (const item of state.localEntries) {
+      const kind = item.isDir ? 'dir' : fileKind(item.name, item.mime);
+      listEl.appendChild(
+        el('div', {
+          class: 'f-row',
+          onClick: (ev) => {
+            if (ev.target.closest('a, button')) return;
+            if (item.isDir) {
+              state.localPath = item.path;
+              refreshGuestFiles();
+            } else {
+              openRemotePreview('', item);
+            }
+          },
+        },
+          el('div', { class: `f-icon${item.isDir ? ' dir' : ''}` }, icon(iconForKind(kind), 16)),
+          el('div', { class: 'f-info' },
+            el('div', { class: 'f-name' }, item.name),
+            el('div', { class: 'f-meta' }, item.isDir ? 'Folder' : formatBytes(item.size))
+          ),
+          !item.isDir ? el('a', {
+            href: `./api/download?path=${encodeURIComponent(item.path)}`,
+            class: 'btn btn-secondary btn-sm',
+            download: item.name,
+          }, icon('download', 13), 'Save') : null
+        )
+      );
+    }
+  }
+
+  const parts = state.localPath.split('/').filter(Boolean);
+  const crumbs = el('nav', { class: 'breadcrumbs' },
+    el('button', {
+      class: `crumb-btn${parts.length === 0 ? ' current' : ''}`,
+      onClick: () => { state.localPath = '/'; refreshGuestFiles(); },
+    }, GUEST_HOST_NAME)
+  );
+  let acc = '';
+  parts.forEach((seg) => {
+    acc += '/' + seg;
+    const t = acc;
+    crumbs.appendChild(el('span', { class: 'hint' }, '/'));
+    crumbs.appendChild(el('button', { class: 'crumb-btn', onClick: () => { state.localPath = t; refreshGuestFiles(); } }, seg));
+  });
+
+  stage.appendChild(
+    el('div', { class: 'home-wrap', style: { maxWidth: '720px' } },
+      el('div', { class: 'identity-hero' },
+        el('div', { class: 'identity-hero-left' },
+          el('div', { class: 'device-avatar', style: { background: deviceColor(GUEST_HOST_NAME) } }, deviceInitials(GUEST_HOST_NAME)),
+          el('div', null,
+            el('div', { class: 'identity-hero-name' }, GUEST_HOST_NAME),
+            el('div', { class: 'identity-hero-sub' }, 'Direct Wi-Fi · No install needed')
+          )
+        ),
+        state.perms.upload ? el('button', {
+          type: 'button',
+          class: 'btn btn-primary',
+          onClick: () => document.getElementById('picker-guest-upload').click(),
+        }, icon('upload', 15), 'Send files') : null
+      ),
+      el('div', { class: 'explorer-card', style: { minHeight: '300px' } },
+        el('div', { class: 'explorer-bar' },
+          crumbs,
+          el('button', { class: 'btn-icon', title: 'Refresh', onClick: refreshGuestFiles }, icon('refresh', 14))
+        ),
+        listEl
+      )
+    )
+  );
+}
+
+/* Inline Preview Modal (Works in both Native remote browse and Guest browser!) */
+function openRemotePreview(baseUrl, item) {
+  const cleanBase = baseUrl ? baseUrl.replace(/\/$/, '') : '';
+  const previewUrl = `${cleanBase}/api/preview?path=${encodeURIComponent(item.path)}`;
+  const downloadUrl = `${cleanBase}/api/download?path=${encodeURIComponent(item.path)}`;
+  const kind = fileKind(item.name, item.mime);
+
+  const close = () => { bd.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = (ev) => { if (ev.key === 'Escape') close(); };
+  document.addEventListener('keydown', onKey);
+
+  let mediaEl;
+  if (kind === 'image') mediaEl = el('img', { src: previewUrl, alt: item.name });
+  else if (kind === 'video') mediaEl = el('video', { src: previewUrl, controls: true, autoplay: false });
+  else if (kind === 'audio') mediaEl = el('audio', { src: previewUrl, controls: true });
+  else if ((item.mime || '').includes('pdf')) mediaEl = el('iframe', { src: previewUrl, title: item.name });
+  else mediaEl = el('div', { class: 'radar-empty' }, `${item.name} · ${formatBytes(item.size)}`);
+
+  const bd = el('div', { class: 'modal-backdrop', onClick: (ev) => { if (ev.target === bd) close(); } },
+    el('div', { class: 'modal-dialog wide', role: 'dialog', 'aria-modal': 'true', 'aria-label': item.name },
+      el('div', { class: 'modal-header' },
+        el('h2', { class: 'modal-title' }, item.name),
+        el('button', { class: 'btn-icon', 'aria-label': 'Close preview', onClick: close }, icon('x', 18))
+      ),
+      el('div', { class: 'modal-body' },
+        el('div', { class: 'preview-stage' }, mediaEl)
+      ),
+      el('div', { class: 'modal-footer' },
+        el('a', { href: downloadUrl, download: item.name, class: 'btn btn-primary btn-sm' }, icon('download', 13), 'Download'),
+        el('button', { class: 'btn btn-ghost btn-sm', onClick: close }, 'Close')
+      )
+    )
+  );
+  document.body.appendChild(bd);
+}
+
+/* ===========================
+   VIEW 4: GITHUB PAGES DOWNLOAD LANDING
+   =========================== */
+function renderDownloadLanding() {
+  document.getElementById('nav-home').classList.add('hidden');
+  document.getElementById('nav-files').classList.add('hidden');
+  document.getElementById('btn-transfers').classList.add('hidden');
+  document.getElementById('btn-settings').classList.add('hidden');
+  document.getElementById('mobile-nav').classList.add('hidden');
+  updateStatusPill();
+
+  const stage = document.getElementById('main-stage');
+  clearEl(stage);
+  stage.appendChild(
+    el('div', { class: 'landing-wrap' },
+      el('img', { src: './icons/icon.svg', alt: 'Fero', class: 'landing-logo' }),
+      el('h2', { class: 'landing-title' }, 'Share files across Wi-Fi like magic.'),
+      el('p', { class: 'landing-sub' },
+        'Fero is now a full native app for Windows, macOS, Linux, and Android. Automatic nearby scanning, direct multi-device streaming, and zero-install QR browser sharing.'
+      ),
+      el('div', { class: 'dl-grid' },
+        el('a', { href: RELEASE_LATEST_PAGE, class: 'btn btn-primary', style: { height: '42px' } }, icon('download', 15), 'Download Latest Release'),
+        el('a', { href: 'https://github.com/ShyamRaval/Fero', class: 'btn btn-secondary', style: { height: '42px' } }, 'View Source on GitHub')
+      ),
+      el('p', { class: 'hint' }, 'Free & open-source · No cloud · No accounts · No fees.')
+    )
+  );
+}
+
+/* Settings Modal (Native) */
+function openSettingsModal() {
+  if (!IS_NATIVE) return;
+  const close = () => { bd.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = (ev) => { if (ev.key === 'Escape') close(); };
+  document.addEventListener('keydown', onKey);
+
+  const nameInput = el('input', { type: 'text', class: 'input', value: state.deviceName, maxlength: 48 });
   const themeSeg = el('div', { class: 'segmented' });
   ['dark', 'light', 'system'].forEach((t) => {
     themeSeg.appendChild(el('button', {
-      class: settings.theme === t ? 'active' : '',
+      class: state.theme === t ? 'active' : '',
       onClick: (ev) => {
-        settings.theme = t;
-        saveSettings();
+        state.theme = t;
         applyTheme();
+        invoke('set_prefs', { theme: t }).catch(() => {});
         Array.from(themeSeg.children).forEach((b) => b.classList.remove('active'));
         ev.currentTarget.classList.add('active');
       },
@@ -1169,11 +1183,10 @@ function openSettingsModal() {
     el('label', { class: 'switch' },
       el('input', {
         type: 'checkbox',
-        checked: Boolean(settings.perms[key]),
-        onChange: (ev) => {
-          settings.perms[key] = ev.target.checked;
-          saveSettings();
-          peerManager.broadcastPermsUpdate();
+        checked: Boolean(state.perms[key]),
+        onChange: async (ev) => {
+          state.perms[key] = ev.target.checked;
+          try { await invoke('set_perms', { perms: state.perms }); } catch (err) { showToast(String(err), 'error'); }
         },
       }),
       el('span', { class: 'switch-track' })
@@ -1181,585 +1194,308 @@ function openSettingsModal() {
   );
 
   const updateStatusEl = el('span', { class: 'hint' }, '');
-  const runManualUpdateCheck = async () => {
-    updateStatusEl.textContent = 'Checking GitHub Releases…';
-    const res = await checkForAppUpdate(APP_VERSION);
-    if (res.available) {
-      updateStatusEl.textContent = `Fero v${res.version} is available!`;
-      showReleaseUpdateBanner(res);
-    } else if (res.offline) {
-      updateStatusEl.textContent = 'Offline — could not check right now.';
-    } else {
-      updateStatusEl.textContent = `You're up to date (v${APP_VERSION}).`;
-    }
-  };
-
-  // Subtle 7-tap unlock on version label inside About (keeps Developer Mode out of sight)
-  let devTapCount = 0;
-  let devTapReset = null;
-  const onVersionTap = () => {
-    if (settings.devUnlocked) return;
-    devTapCount++;
-    clearTimeout(devTapReset);
-    devTapReset = setTimeout(() => { devTapCount = 0; }, 2200);
-    if (devTapCount >= 5 && devTapCount < 7) {
-      const left = 7 - devTapCount;
-      showToast(`${left} more ${left === 1 ? 'tap' : 'taps'} to unlock developer options`, 'default', 1600);
-    } else if (devTapCount >= 7) {
-      devTapCount = 0;
-      settings.devUnlocked = true;
-      saveSettings();
+  let devTaps = 0;
+  let devTimer = null;
+  const onVerTap = () => {
+    if (state.devUnlocked) return;
+    devTaps++;
+    clearTimeout(devTimer);
+    devTimer = setTimeout(() => { devTaps = 0; }, 2200);
+    if (devTaps >= 5 && devTaps < 7) showToast(`${7 - devTaps} more taps for Developer Mode`, 'default', 1200);
+    if (devTaps >= 7) {
+      devTaps = 0;
+      state.devUnlocked = true;
       toggleDevMode(true);
       close();
       showToast('Developer Mode unlocked', 'ok');
     }
   };
 
-  const modalBody = el('div', { class: 'modal-body' },
-    el('div', { class: 'field' },
-      el('label', null, 'Device Display Name'),
-      el('div', { class: 'row-inline', style: { flexWrap: 'nowrap' } },
-        nameInput,
-        el('button', {
-          class: 'btn btn-ghost btn-sm',
-          title: 'Generate a new friendly name',
-          onClick: () => {
-            const next = generateDeviceName();
-            nameInput.value = next;
-            settings.deviceName = next;
-            settings.deviceNameCustomized = false;
-            saveSettings();
-            peerManager.notifyNameChanged(next);
-            updateConnectionUI();
-            showToast(`Renamed to ${next}`, 'ok');
-          },
-        }, icon('refresh', 13)),
-        el('button', {
-          class: 'btn btn-secondary btn-sm',
-          onClick: () => {
-            const v = nameInput.value.trim();
-            if (!v) return;
-            settings.deviceName = v;
-            settings.deviceNameCustomized = true;
-            saveSettings();
-            peerManager.notifyNameChanged(v);
-            updateConnectionUI();
-            showToast('Device name updated', 'ok');
-          },
-        }, 'Save')
-      )
-    ),
-    el('div', { class: 'field' }, el('label', null, 'Appearance'), themeSeg),
-    el('div', { class: 'divider' }),
-    el('div', { class: 'field' },
-      el('label', null, 'Peer Permissions (What connected devices can do on your shelf)'),
-      makePermSwitch('Allow browsing my shelf', 'Peers can list folders and preview files.', 'browse'),
-      makePermSwitch('Allow uploading files', 'Peers can send files and create folders.', 'upload'),
-      makePermSwitch('Allow deleting & renaming', 'Off by default for safety.', 'delete')
-    ),
-    el('div', { class: 'divider' }),
-    el('div', { class: 'field' },
-      el('label', null, 'App Updates'),
-      el('div', { class: 'switch-row' },
-        el('div', { class: 'switch-info' },
-          el('span', { class: 'switch-title' }, 'Auto-check for updates'),
-          el('span', { class: 'switch-desc' }, 'Read-only version check on GitHub Releases when online.')
-        ),
-        el('label', { class: 'switch' },
-          el('input', {
-            type: 'checkbox',
-            checked: Boolean(settings.autoCheckUpdates),
-            onChange: (ev) => {
-              settings.autoCheckUpdates = ev.target.checked;
-              saveSettings();
-            },
-          }),
-          el('span', { class: 'switch-track' })
-        )
-      ),
-      el('div', { class: 'row-between', style: { paddingTop: '4px' } },
-        updateStatusEl,
-        el('button', {
-          type: 'button',
-          class: 'btn btn-secondary btn-sm',
-          onClick: runManualUpdateCheck,
-        }, icon('refresh', 12), 'Check now')
-      )
-    ),
-    settings.devUnlocked ? el('div', { class: 'divider' }) : null,
-    settings.devUnlocked ? el('div', { class: 'switch-row' },
-      el('div', { class: 'switch-info' },
-        el('span', { class: 'switch-title' }, 'Developer Mode'),
-        el('span', { class: 'switch-desc' }, 'Show diagnostics console, SDP inspector & internet STUN option.')
-      ),
-      el('label', { class: 'switch' },
-        el('input', {
-          type: 'checkbox',
-          checked: Boolean(settings.devMode),
-          onChange: (ev) => toggleDevMode(ev.target.checked),
-        }),
-        el('span', { class: 'switch-track' })
-      )
-    ) : null,
-    el('div', { class: 'divider' }),
-    el('div', { class: 'about-row' },
-      el('span', null, 'About Fero'),
-      el('button', {
-        type: 'button',
-        class: 'about-version-btn mono',
-        onClick: onVersionTap,
-      }, `v${APP_VERSION} · Offline-first`)
-    )
-  );
-
-  const backdrop = el('div', {
-    class: 'modal-backdrop',
-    onClick: (ev) => { if (ev.target === backdrop) close(); },
-  },
+  const bd = el('div', { class: 'modal-backdrop', onClick: (ev) => { if (ev.target === bd) close(); } },
     el('div', { class: 'modal-dialog narrow', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Settings' },
       el('div', { class: 'modal-header' },
         el('h2', { class: 'modal-title' }, 'Settings'),
         el('button', { class: 'btn-icon', 'aria-label': 'Close settings', onClick: close }, icon('x', 18))
       ),
-      modalBody,
+      el('div', { class: 'modal-body' },
+        el('div', { class: 'field' },
+          el('label', null, 'Device Name'),
+          el('div', { class: 'row-inline', style: { flexWrap: 'nowrap' } },
+            nameInput,
+            el('button', {
+              class: 'btn btn-secondary btn-sm',
+              onClick: async () => {
+                const v = nameInput.value.trim();
+                if (!v) return;
+                try {
+                  await invoke('set_device_name', { name: v });
+                  state.deviceName = v;
+                  renderCurrent();
+                  showToast('Device name saved', 'ok');
+                } catch (err) { showToast(String(err), 'error'); }
+              },
+            }, 'Save')
+          )
+        ),
+        el('div', { class: 'field' }, el('label', null, 'Appearance'), themeSeg),
+        el('div', { class: 'divider' }),
+        el('div', { class: 'field' },
+          el('label', null, 'Shared Folder'),
+          el('div', { class: 'row-between', style: { gap: '8px' } },
+            el('span', { class: 'hint mono', style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, state.shareDir || state.shareDirName),
+            isTauriDesktop() ? el('button', {
+              class: 'btn btn-secondary btn-sm',
+              onClick: () => invoke('open_share_folder').catch(() => {}),
+            }, 'Open') : null
+          )
+        ),
+        el('div', { class: 'divider' }),
+        el('div', { class: 'field' },
+          el('label', null, 'Permissions for Nearby Devices'),
+          makePermSwitch('Allow browsing', 'Peers can list and download files from your folder.', 'browse'),
+          makePermSwitch('Allow sending files', 'Peers can send files and create folders.', 'upload'),
+          makePermSwitch('Allow renaming & deleting', 'Off by default for safety.', 'delete')
+        ),
+        el('div', { class: 'divider' }),
+        el('div', { class: 'field' },
+          el('label', null, 'Updates'),
+          el('div', { class: 'switch-row' },
+            el('div', { class: 'switch-info' },
+              el('span', { class: 'switch-title' }, 'Auto-check for updates'),
+              el('span', { class: 'switch-desc' }, 'Checks GitHub Releases when online.')
+            ),
+            el('label', { class: 'switch' },
+              el('input', {
+                type: 'checkbox',
+                checked: Boolean(state.autoCheckUpdates),
+                onChange: (ev) => {
+                  state.autoCheckUpdates = ev.target.checked;
+                  invoke('set_prefs', { autoCheckUpdates: state.autoCheckUpdates }).catch(() => {});
+                },
+              }),
+              el('span', { class: 'switch-track' })
+            )
+          ),
+          el('div', { class: 'row-between' },
+            updateStatusEl,
+            el('button', {
+              class: 'btn btn-secondary btn-sm',
+              onClick: async () => {
+                updateStatusEl.textContent = 'Checking…';
+                const rel = await checkForAppUpdate(APP_VERSION);
+                if (rel.available) { updateStatusEl.textContent = `v${rel.version} available!`; showUpdateBanner(rel); }
+                else if (rel.offline) updateStatusEl.textContent = 'Offline — try again later.';
+                else updateStatusEl.textContent = `Up to date (v${APP_VERSION}).`;
+              },
+            }, icon('refresh', 12), 'Check now')
+          )
+        ),
+        el('div', { class: 'divider' }),
+        el('div', { class: 'about-row' },
+          el('span', null, 'About Fero'),
+          el('button', {
+            type: 'button',
+            class: 'about-version-btn mono',
+            onClick: onVerTap,
+          }, `v${APP_VERSION} · Native LAN`)
+        )
+      ),
       el('div', { class: 'modal-footer' },
         el('button', { class: 'btn btn-primary btn-sm', onClick: close }, 'Done')
       )
     )
   );
-  document.body.appendChild(backdrop);
+  document.body.appendChild(bd);
+}
+
+function showUpdateBanner(rel) {
+  state.availableRelease = rel;
+  document.getElementById('update-banner-text').textContent = `Fero v${rel.version} is available.`;
+  document.getElementById('btn-update-action').textContent =
+    rel.source === 'tauri' ? 'Update & Restart' : (rel.source === 'android' ? 'Download APK' : 'Download');
+  document.getElementById('update-banner').classList.remove('hidden');
 }
 
 function toggleDevMode(forceVal) {
-  if (!settings.devUnlocked) {
-    settings.devMode = false;
-    devtools.close();
-    return;
-  }
-  settings.devMode = typeof forceVal === 'boolean' ? forceVal : !settings.devMode;
-  saveSettings();
-  if (settings.devMode) {
-    devtools.open();
-  } else {
-    devtools.close();
-  }
+  if (!state.devUnlocked) { state.devMode = false; devtools?.close(); return; }
+  state.devMode = typeof forceVal === 'boolean' ? forceVal : !state.devMode;
+  if (state.devMode) devtools?.open();
+  else devtools?.close();
 }
 
-function lockDevMode() {
-  settings.devUnlocked = false;
-  settings.devMode = false;
-  settings.usePublicStun = false;
-  saveSettings();
-  devtools.close();
-  renderRemotePane();
-  showToast('Developer Mode hidden (Offline / LAN only restored)', 'info');
-}
-
-/* Drag & Drop Recursive Entry Extraction */
-async function collectDroppedFiles(dataTransfer) {
-  const results = [];
-  const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
-  const hasEntries = items.some((it) => typeof it.webkitGetAsEntry === 'function');
-
-  if (hasEntries) {
-    const readEntry = (entry, prefix = '') => new Promise((resolve) => {
-      if (!entry) return resolve();
-      if (entry.isFile) {
-        entry.file((file) => {
-          results.push({ file, relPath: prefix ? `${prefix}/${file.name}` : file.name });
-          resolve();
-        }, () => resolve());
-      } else if (entry.isDirectory) {
-        const reader = entry.createReader();
-        const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-        const readAll = () => {
-          reader.readEntries(async (batch) => {
-            if (!batch || batch.length === 0) return resolve();
-            for (const child of batch) await readEntry(child, nextPrefix);
-            readAll();
-          }, () => resolve());
-        };
-        readAll();
-      } else {
-        resolve();
-      }
-    });
-    for (const it of items) {
-      const entry = it.webkitGetAsEntry();
-      if (entry) await readEntry(entry, '');
-    }
-    return results;
-  }
-
-  for (const file of Array.from(dataTransfer.files || [])) {
-    results.push({ file, relPath: file.name });
-  }
-  return results;
-}
-
-function wirePaneDrop(paneEl, onDropOsFiles, onDropLocalEntry) {
-  let depth = 0;
-  paneEl.addEventListener('dragenter', (ev) => {
-    ev.preventDefault();
-    depth++;
-    paneEl.classList.add('drag-over');
-  });
-  paneEl.addEventListener('dragover', (ev) => {
-    ev.preventDefault();
-  });
-  paneEl.addEventListener('dragleave', () => {
-    depth = Math.max(0, depth - 1);
-    if (depth === 0) paneEl.classList.remove('drag-over');
-  });
-  paneEl.addEventListener('drop', async (ev) => {
-    ev.preventDefault();
-    depth = 0;
-    paneEl.classList.remove('drag-over');
-
-    const localEntryPath = ev.dataTransfer?.getData('application/x-fero-local');
-    if (localEntryPath && onDropLocalEntry) {
-      const entry = state.draggedLocalEntry;
-      state.draggedLocalEntry = null;
-      if (entry) await onDropLocalEntry(entry);
-      return;
-    }
-
-    const dropped = await collectDroppedFiles(ev.dataTransfer);
-    if (dropped.length > 0) await onDropOsFiles(dropped);
-  });
-}
-
-/* Split-Pane Resize */
-function wireSplitter() {
-  const splitter = document.getElementById('pane-splitter');
-  const container = document.getElementById('panes-container');
-  const leftPane = document.getElementById('pane-local');
-  const applyPct = (pct) => {
-    const p = clamp(pct, 26, 74);
-    leftPane.style.flex = `0 0 ${p}%`;
-    settings.splitPct = p;
-  };
-  applyPct(settings.splitPct || 50);
-
-  let dragging = false;
-  const onMove = (ev) => {
-    if (!dragging) return;
-    const x = ev.touches ? ev.touches[0].clientX : ev.clientX;
-    const rect = container.getBoundingClientRect();
-    applyPct(((x - rect.left) / Math.max(1, rect.width)) * 100);
-  };
-  const onUp = () => {
-    if (!dragging) return;
-    dragging = false;
-    splitter.classList.remove('dragging');
-    saveSettings();
-    window.removeEventListener('mousemove', onMove);
-    window.removeEventListener('mouseup', onUp);
-  };
-  splitter.addEventListener('mousedown', () => {
-    dragging = true;
-    splitter.classList.add('dragging');
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-  });
-}
-
-function syncMobilePaneSwitch() {
-  document.getElementById('panes-container').dataset.mobilePane = state.mobilePane;
-  document.getElementById('mob-tab-local').classList.toggle('active', state.mobilePane === 'local');
-  document.getElementById('mob-tab-remote').classList.toggle('active', state.mobilePane === 'remote');
-  document.getElementById('mob-tab-local').setAttribute('aria-selected', String(state.mobilePane === 'local'));
-  document.getElementById('mob-tab-remote').setAttribute('aria-selected', String(state.mobilePane === 'remote'));
-}
-
-/* Service Worker, Install & Native Release Update Handling */
-function showSwUpdateBanner(worker) {
-  state.waitingSwWorker = worker;
-  state.updateBannerMode = 'sw';
-  const txt = document.getElementById('update-banner-text');
-  const btn = document.getElementById('btn-sw-reload');
-  if (txt) txt.textContent = 'A new version of Fero is ready.';
-  if (btn) btn.textContent = 'Reload';
-  document.getElementById('update-banner')?.classList.remove('hidden');
-}
-
-function showReleaseUpdateBanner(rel) {
-  state.availableRelease = rel;
-  state.updateBannerMode = 'release';
-  const txt = document.getElementById('update-banner-text');
-  const btn = document.getElementById('btn-sw-reload');
-  if (txt) txt.textContent = `Fero v${rel.version} is available on GitHub Releases.`;
-  if (btn) btn.textContent = rel.source === 'tauri' ? 'Update & Restart' : (rel.source === 'android' ? 'Download APK' : 'View Release');
-  document.getElementById('update-banner')?.classList.remove('hidden');
-}
-
-function setupPwa() {
-  const offlineChip = document.getElementById('offline-chip');
-  const updateOffline = () => offlineChip.classList.toggle('hidden', navigator.onLine);
-  window.addEventListener('online', updateOffline);
-  window.addEventListener('offline', updateOffline);
-  updateOffline();
-
-  window.addEventListener('beforeinstallprompt', (ev) => {
-    ev.preventDefault();
-    state.deferredInstallPrompt = ev;
-    document.getElementById('btn-install').classList.remove('hidden');
-  });
-  window.addEventListener('appinstalled', () => {
-    state.deferredInstallPrompt = null;
-    document.getElementById('btn-install').classList.add('hidden');
-    showToast('Fero installed!', 'ok');
-  });
-
-  document.getElementById('btn-install').addEventListener('click', async () => {
-    if (state.deferredInstallPrompt) {
-      state.deferredInstallPrompt.prompt();
-      await state.deferredInstallPrompt.userChoice;
-      state.deferredInstallPrompt = null;
-      document.getElementById('btn-install').classList.add('hidden');
-    }
-  });
-
-  if ('serviceWorker' in navigator && window.isSecureContext && !isNativeRuntime()) {
-    navigator.serviceWorker.register('./sw.js', { scope: './' })
-      .then((reg) => {
-        logger.info('sw', 'Service worker registered', { scope: reg.scope });
-        if (reg.waiting) showSwUpdateBanner(reg.waiting);
-        reg.addEventListener('updatefound', () => {
-          const nw = reg.installing;
-          if (!nw) return;
-          nw.addEventListener('statechange', () => {
-            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
-              showSwUpdateBanner(nw);
-            }
-          });
-        });
-      })
-      .catch((err) => logger.warn('sw', 'SW registration skipped/failed', err));
-
-    let refreshing = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (refreshing) return;
-      refreshing = true;
-      window.location.reload();
-    });
-  }
-
-  document.getElementById('btn-sw-reload').addEventListener('click', async () => {
-    if (state.updateBannerMode === 'sw') {
-      state.waitingSwWorker?.postMessage({ type: 'SKIP_WAITING' });
-    } else if (state.updateBannerMode === 'release' && state.availableRelease) {
-      if (state.availableRelease.source === 'tauri' && isTauriDesktop()) {
-        try {
-          showToast('Downloading update…', 'info');
-          await installTauriUpdate();
-        } catch (err) {
-          showToast(err.message || 'Could not install update automatically.', 'warn');
-          window.open(state.availableRelease.url || RELEASE_LATEST_PAGE, '_blank', 'noopener');
-        }
-      } else {
-        window.open(state.availableRelease.url || RELEASE_LATEST_PAGE, '_blank', 'noopener');
-      }
-    }
-  });
-  document.getElementById('btn-sw-dismiss').addEventListener('click', () => {
-    document.getElementById('update-banner').classList.add('hidden');
-  });
-}
-
-/* Bind UI Event Listeners */
-function bindEvents() {
-  document.getElementById('btn-status-pill').addEventListener('click', () => openConnect());
-  document.getElementById('btn-connect').addEventListener('click', () => openConnect());
-  document.getElementById('btn-transfers').addEventListener('click', openTransfersDrawer);
-  document.getElementById('btn-settings').addEventListener('click', openSettingsModal);
+/* Wire Global Events */
+function bindGlobalEvents() {
   document.getElementById('btn-theme').addEventListener('click', () => {
     const cur = document.documentElement.dataset.theme;
-    settings.theme = cur === 'dark' ? 'light' : 'dark';
-    saveSettings();
+    state.theme = cur === 'dark' ? 'light' : 'dark';
     applyTheme();
+    if (IS_NATIVE) invoke('set_prefs', { theme: state.theme }).catch(() => {});
   });
+  document.getElementById('btn-status-pill').addEventListener('click', () => { if (IS_NATIVE) switchTab('home'); });
+  document.getElementById('nav-home').addEventListener('click', () => switchTab('home'));
+  document.getElementById('nav-files').addEventListener('click', () => switchTab('files'));
+  document.getElementById('btn-transfers').addEventListener('click', openTransfersDrawer);
+  document.getElementById('btn-settings').addEventListener('click', openSettingsModal);
 
-  // Mobile nav
-  document.getElementById('mob-tab-local').addEventListener('click', () => { state.mobilePane = 'local'; syncMobilePaneSwitch(); });
-  document.getElementById('mob-tab-remote').addEventListener('click', () => { state.mobilePane = 'remote'; syncMobilePaneSwitch(); });
-  document.getElementById('mnav-files').addEventListener('click', () => {
-    if (settings.devMode) toggleDevMode(false);
-    closeTransfersDrawer();
-  });
-  document.getElementById('mnav-connect').addEventListener('click', () => openConnect());
+  document.getElementById('mnav-home').addEventListener('click', () => switchTab('home'));
+  document.getElementById('mnav-files').addEventListener('click', () => switchTab('files'));
   document.getElementById('mnav-transfers').addEventListener('click', openTransfersDrawer);
   document.getElementById('mnav-settings').addEventListener('click', openSettingsModal);
 
-  // Source tabs
-  document.getElementById('src-tab-vault').addEventListener('click', () => {
-    state.localSource = 'vault';
-    state.localPath = '/';
-    state.localSelected.clear();
-    syncSourceTabs();
-    refreshLocal();
-  });
-  document.getElementById('src-tab-folder').addEventListener('click', () => {
-    state.localSource = 'folder';
-    state.localPath = '/';
-    state.localSelected.clear();
-    syncSourceTabs();
-    refreshLocal();
-  });
-
-  // Search / Sort / View toggles
-  document.getElementById('local-search').addEventListener('input', (e) => { state.localSearch = e.target.value; renderLocalPane(); });
-  document.getElementById('local-sort').addEventListener('change', (e) => { state.localSort = e.target.value; renderLocalPane(); });
-  document.getElementById('local-view-list').addEventListener('click', () => {
-    state.localView = 'list';
-    document.getElementById('local-view-list').classList.add('active');
-    document.getElementById('local-view-grid').classList.remove('active');
-    renderLocalPane();
-  });
-  document.getElementById('local-view-grid').addEventListener('click', () => {
-    state.localView = 'grid';
-    document.getElementById('local-view-grid').classList.add('active');
-    document.getElementById('local-view-list').classList.remove('active');
-    renderLocalPane();
-  });
-
-  document.getElementById('remote-search').addEventListener('input', (e) => {
-    const s = peerManager.getActiveSession();
-    if (!s) return;
-    s.search = e.target.value;
-    renderRemotePane();
-  });
-  document.getElementById('remote-sort').addEventListener('change', (e) => {
-    const s = peerManager.getActiveSession();
-    if (!s) return;
-    s.sort = e.target.value;
-    renderRemotePane();
-  });
-  document.getElementById('remote-view-list').addEventListener('click', () => {
-    const s = peerManager.getActiveSession();
-    if (!s) return;
-    s.view = 'list';
-    renderRemotePane();
-  });
-  document.getElementById('remote-view-grid').addEventListener('click', () => {
-    const s = peerManager.getActiveSession();
-    if (!s) return;
-    s.view = 'grid';
-    renderRemotePane();
-  });
-
-  // Hidden file & folder inputs
-  document.getElementById('hidden-file-input').addEventListener('change', async (ev) => {
-    const files = Array.from(ev.target.files || []).map((file) => ({ file }));
-    ev.target.value = '';
-    if (files.length) await addFilesToLocal(files);
-  });
-  document.getElementById('hidden-dir-input').addEventListener('change', async (ev) => {
-    if (ev.target.files?.length) {
-      localFolder.openFromFileList(ev.target.files);
-      state.localSource = 'folder';
-      state.localPath = '/';
-      state.localSelected.clear();
-      syncSourceTabs();
-      await refreshLocal();
-      showToast(`Imported folder "${localFolder.rootName}"`, 'ok');
+  document.getElementById('btn-update-action').addEventListener('click', async () => {
+    const rel = state.availableRelease;
+    if (!rel) return;
+    if (rel.source === 'tauri' && isTauriDesktop()) {
+      try { showToast('Installing update…', 'info'); await installTauriUpdate(); }
+      catch (err) { showToast(String(err), 'warn'); window.open(rel.url || RELEASE_LATEST_PAGE, '_blank', 'noopener'); }
+    } else {
+      window.open(rel.url || RELEASE_LATEST_PAGE, '_blank', 'noopener');
     }
+  });
+  document.getElementById('btn-update-dismiss').addEventListener('click', () => {
+    document.getElementById('update-banner').classList.add('hidden');
+  });
+
+  // Native "Send" picker: streams straight to connected peers OR holds ready for 1-tap send!
+  document.getElementById('picker-send-files').addEventListener('change', async (ev) => {
+    const files = Array.from(ev.target.files || []);
     ev.target.value = '';
+    if (!files.length) return;
+    const targets = Array.from(state.connectedPeers.values());
+    if (targets.length > 0) {
+      await sendPickedFilesToTargets(files, targets);
+    } else {
+      state.pendingSendFiles = files;
+      switchTab('home');
+      showToast('Now tap a nearby device to send!', 'info');
+    }
   });
 
-  // Drag-and-drop panes
-  wirePaneDrop(
-    document.getElementById('pane-local'),
-    (files) => addFilesToLocal(files),
-    null
-  );
-  wirePaneDrop(
-    document.getElementById('pane-remote'),
-    (files) => sendRawFilesToPeer(files, peerManager.getActiveSession()),
-    (localEntry) => sendLocalEntries([localEntry], peerManager.getActiveSession())
-  );
-
-  // Multi-peer events
-  peerManager.on('state', () => updateConnectionUI());
-  peerManager.on('peers', () => updateConnectionUI());
-  peerManager.on('close', () => updateConnectionUI());
-  peerManager.on('active-peer', (session) => {
-    if (session && !session.entries.length && !session.loading) refreshRemote(session);
-    renderRemotePane();
+  // Web Guest upload picker
+  document.getElementById('picker-guest-upload').addEventListener('change', async (ev) => {
+    const files = Array.from(ev.target.files || []);
+    ev.target.value = '';
+    if (!files.length) return;
+    openTransfersDrawer();
+    for (const f of files) {
+      try { await uploadBrowserFileToUrl('', GUEST_HOST_NAME, f, state.localPath || '/'); }
+      catch (err) { showToast(`Upload failed: ${err.message}`, 'error'); }
+    }
+    await refreshGuestFiles();
   });
 
-  // Keyboard shortcuts (Dev Mode toggle active only once unlocked in Settings -> About)
   window.addEventListener('keydown', (ev) => {
-    if (settings.devUnlocked && (ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'd') {
+    if (state.devUnlocked && (ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'd') {
       ev.preventDefault();
       toggleDevMode();
     } else if (ev.key === 'Escape' && drawerBackdropEl) {
       closeTransfersDrawer();
     }
   });
-
-  window.addEventListener('beforeunload', () => peerManager.stopDiscovery());
 }
 
 /* Bootstrap */
 async function start() {
-  applyTheme();
   initIcons();
-  bindEvents();
-  wireSplitter();
-  setupPwa();
+  applyTheme();
+  bindGlobalEvents();
 
-  await vault.init();
+  if (IS_GUEST) {
+    await initGuestMode();
+    return;
+  }
 
-  // Ingest any files received via Android Share Target
-  const shared = await drainShareTargetInbox();
-  if (shared.length > 0) {
-    await vault.mkdir('/Inbox');
-    for (const item of shared) {
-      const dest = await vault.uniquePath(joinPath('/Inbox', sanitizeName(item.name)));
-      await vault.putFile(dest, item.blob, { mime: item.type, lastModified: item.lastModified });
+  if (!IS_NATIVE) {
+    renderDownloadLanding();
+    return;
+  }
+
+  document.getElementById('mobile-nav').classList.remove('hidden');
+
+  devtools = new DevToolsPanel(document.getElementById('devtools-dock'), {
+    appVersion: APP_VERSION,
+    getSnapshot: () => ({
+      deviceId: state.deviceId,
+      deviceName: state.deviceName,
+      lanInfo: state.lanInfo,
+      shareDir: state.shareDir,
+      mdnsCount: state.mdnsPeers.size,
+      scanCount: state.scanPeers.size,
+      connectedCount: state.connectedPeers.size,
+      guestCount: state.guestPeers.length,
+    }),
+    onScanNow: () => runLanScan(false),
+    onClose: () => toggleDevMode(false),
+    onLock: () => { state.devUnlocked = false; toggleDevMode(false); showToast('Developer Mode hidden', 'info'); },
+    onToast: showToast,
+  });
+
+  const boot = await invoke('get_app_state');
+  state.deviceId = boot.deviceId;
+  state.deviceName = boot.deviceName;
+  state.os = boot.os;
+  state.shareDir = boot.shareDir;
+  state.shareDirName = boot.shareDirName;
+  state.perms = boot.perms || state.perms;
+  state.theme = boot.theme || 'dark';
+  state.autoCheckUpdates = boot.autoCheckUpdates !== false;
+  state.lanInfo = boot.lanInfo;
+  applyTheme();
+  updateStatusPill();
+  renderHome();
+  await refreshLocalFiles();
+
+  // Live Rust events
+  listen('fero://lan-ready', (ev) => {
+    state.lanInfo = ev.payload;
+    updateStatusPill();
+    if (state.tab === 'home') renderHome();
+  });
+  listen('fero://mdns-peers', (ev) => {
+    state.mdnsPeers.clear();
+    for (const p of ev.payload || []) {
+      if (p.id && p.id !== state.deviceId) state.mdnsPeers.set(p.id, p);
     }
-    state.localPath = '/Inbox';
-    showToast(`Saved ${shared.length} shared ${shared.length === 1 ? 'item' : 'items'} to Inbox`, 'ok');
-  }
+    if (state.tab === 'home') renderHome();
+  });
+  listen('fero://peer-hello', (ev) => {
+    const p = ev.payload;
+    if (!p || !p.id || p.id === state.deviceId) return;
+    if (!state.connectedPeers.has(p.id)) {
+      state.connectedPeers.set(p.id, {
+        id: p.id, name: p.name, os: p.os || 'Device', url: p.url,
+        perms: { browse: true, upload: true, delete: false },
+        path: '/', entries: [], loading: false, error: null, selected: new Set(),
+      });
+      showToast(`${p.name} connected`, 'ok');
+      updateStatusPill();
+      renderCurrent();
+    }
+  });
+  listen('fero://guest-peers', (ev) => {
+    state.guestPeers = ev.payload?.peers || [];
+    updateStatusPill();
+  });
+  listen('fero://transfer', (ev) => upsertTransfer(ev.payload));
+  listen('fero://files-changed', () => { refreshLocalFiles(); });
 
-  peerManager.startDiscovery();
-  if (settings.devUnlocked && settings.devMode) toggleDevMode(true);
-  updateConnectionUI();
-  await refreshLocal();
+  // Kick off fast LAN subnet scan (finds peers even if mDNS multicast is blocked!)
+  runLanScan(true);
+  scanTimer = setInterval(() => {
+    if (state.tab === 'home') runLanScan(true);
+  }, 18000);
 
-  // Handle URL hash shortcuts (#join=..., #connect)
-  const hash = window.location.hash || '';
-  if (hash.startsWith('#join=')) {
-    const token = hash.slice(6);
-    history.replaceState(null, '', window.location.pathname + window.location.search);
-    openConnect(token);
-  } else if (hash === '#connect') {
-    history.replaceState(null, '', window.location.pathname + window.location.search);
-    openConnect();
-  } else if (hash === '#dev' && settings.devUnlocked) {
-    history.replaceState(null, '', window.location.pathname + window.location.search);
-    toggleDevMode(true);
-  }
-
-  // Optional silent release check (defaults ON in native app, OFF in pure PWA)
-  if (settings.autoCheckUpdates) {
+  if (state.autoCheckUpdates) {
     setTimeout(async () => {
       const rel = await checkForAppUpdate(APP_VERSION);
-      if (rel.available) showReleaseUpdateBanner(rel);
+      if (rel.available) showUpdateBanner(rel);
     }, 2500);
   }
 
-  logger.info('app', 'Fero initialized', {
-    version: APP_VERSION,
-    deviceName: settings.deviceName,
-    offlineLanOnly: !settings.devUnlocked || !settings.usePublicStun,
-    secureContext: window.isSecureContext,
-    native: isNativeRuntime(),
-  });
+  logger.info('app', 'Fero v2.0.0 native initialized', { deviceName: state.deviceName, os: state.os });
 }
 
 start().catch((err) => {
-  console.error('Fero failed to start:', err);
-  showToast('Failed to initialize storage: ' + err.message, 'error', 6000);
+  console.error('Fero init error:', err);
+  showToast('Failed to start Fero: ' + (err?.message || err), 'error', 6000);
 });

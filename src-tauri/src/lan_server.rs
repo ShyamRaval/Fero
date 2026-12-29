@@ -1,21 +1,54 @@
-//! Embedded offline HTTP/1.1 + SSE LAN Hub server for native Fero builds.
-//! Serves the bundled Fero UI to other Wi-Fi devices with zero install,
-//! relays WebRTC pairing signals, and releases its port immediately on exit.
+//! High-speed streaming HTTP/1.1 LAN server for Fero native apps.
+//! Powers:
+//! 1. Direct native-to-native disk streaming (`/api/files`, `/api/upload`, `/api/download`)
+//! 2. Zero-install browser guest mode (`http://<ip>:4183/` served with guest meta tag)
+//! 3. Live SSE presence & transfer notifications (`/api/events`)
 
+use crate::fs_ops::{
+    delete_rel, ensure_subdir, hex_encode, list_dir, mime_for_path, mkdir_rel, rename_rel,
+    safe_join_existing, sanitize_segment, unique_dest_path,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 
-const MAX_SIGNAL_BYTES: usize = 65_536;
+static TX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_tx_id(prefix: &str) -> String {
+    format!("{prefix}-{}-{}", now_millis(), TX_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+const MAX_JSON_BYTES: usize = 65_536;
 const MAX_HEADER_BYTES: usize = 16_384;
-const KEEPALIVE_SECS: u64 = 4;
+const STREAM_CHUNK_BYTES: usize = 65_536;
+const KEEPALIVE_SECS: u64 = 5;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SharePerms {
+    pub browse: bool,
+    pub upload: bool,
+    pub delete: bool,
+}
+
+impl Default for SharePerms {
+    fn default() -> Self {
+        Self {
+            browse: true,
+            upload: true,
+            delete: false,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct LanInfo {
@@ -28,31 +61,90 @@ pub struct LanInfo {
     pub client_count: usize,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct TransferProgress {
+    pub id: String,
+    pub dir: String, // "up" | "down"
+    #[serde(rename = "peerName")]
+    pub peer_name: String,
+    pub name: String,
+    pub size: u64,
+    pub transferred: u64,
+    pub status: String, // "active" | "done" | "failed"
+    #[serde(rename = "speedBps")]
+    pub speed_bps: f64,
+    pub sha256: Option<String>,
+    #[serde(rename = "savedPath")]
+    pub saved_path: Option<String>,
+    pub error: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PeerHelloEvent {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub os: String,
+}
+
 #[derive(Clone, Debug)]
 struct HubClient {
     name: String,
-    is_host: bool,
     tx: mpsc::UnboundedSender<String>,
 }
 
-struct HubState {
-    static_root: PathBuf,
-    lan_ip: String,
-    port: u16,
-    version: String,
+pub struct SharedConfig {
+    pub device_id: String,
+    pub device_name: String,
+    pub share_dir: PathBuf,
+    pub perms: SharePerms,
+}
+
+pub struct HubState {
+    pub app: AppHandle,
+    pub static_root: PathBuf,
+    pub lan_ip: String,
+    pub port: u16,
+    pub version: String,
+    pub os_name: String,
+    pub config: Mutex<SharedConfig>,
     clients: Mutex<HashMap<String, HubClient>>,
 }
 
 impl HubState {
-    fn lan_url(&self) -> String {
+    pub fn lan_url(&self) -> String {
         format!("http://{}:{}/", self.lan_ip, self.port)
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.lock().unwrap().len()
+    }
+
+    pub fn broadcast_event(&self, event: &str, data: &serde_json::Value) {
+        let frame = format!("event: {event}\ndata: {data}\n\n");
+        let map = self.clients.lock().unwrap();
+        for c in map.values() {
+            let _ = c.tx.send(frame.clone());
+        }
+    }
+
+    pub fn notify_files_changed(&self, path: &str) {
+        let payload = json!({ "path": path });
+        self.broadcast_event("files-changed", &payload);
+        let _ = self.app.emit("fero://files-changed", payload);
+    }
+
+    pub fn emit_transfer(&self, progress: &TransferProgress) {
+        let _ = self.app.emit("fero://transfer", progress.clone());
     }
 
     fn peers_json(&self) -> Vec<serde_json::Value> {
         let map = self.clients.lock().unwrap();
         let mut out: Vec<_> = map
             .iter()
-            .map(|(id, c)| json!({ "id": id, "name": c.name, "isHost": c.is_host }))
+            .map(|(id, c)| json!({ "id": id, "name": c.name }))
             .collect();
         out.sort_by(|a, b| {
             a.get("name")
@@ -64,20 +156,14 @@ impl HubState {
     }
 
     fn broadcast_peers(&self) {
-        let frame = format!("event: peers\ndata: {}\n\n", json!({ "peers": self.peers_json() }));
-        let map = self.clients.lock().unwrap();
-        for c in map.values() {
-            let _ = c.tx.send(frame.clone());
-        }
-    }
-
-    fn client_count(&self) -> usize {
-        self.clients.lock().unwrap().len()
+        let val = json!({ "peers": self.peers_json() });
+        self.broadcast_event("peers", &val);
+        let _ = self.app.emit("fero://guest-peers", val);
     }
 }
 
 pub struct LanServerHandle {
-    state: Arc<HubState>,
+    pub state: Arc<HubState>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -97,7 +183,7 @@ impl LanServerHandle {
     }
 }
 
-/// Detects the primary outbound LAN IPv4 without sending any network traffic.
+/// Detects primary outbound LAN IPv4 without sending any packet over the wire.
 pub fn detect_lan_ip() -> String {
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("10.255.255.255:1").is_ok() {
@@ -112,7 +198,20 @@ pub fn detect_lan_ip() -> String {
     "127.0.0.1".to_string()
 }
 
-pub async fn start_lan_server(static_root: PathBuf, version: &str) -> Result<LanServerHandle, String> {
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub async fn start_lan_server(
+    app: AppHandle,
+    static_root: PathBuf,
+    version: &str,
+    os_name: &str,
+    config: SharedConfig,
+) -> Result<LanServerHandle, String> {
     let listener = match TcpListener::bind("0.0.0.0:4183").await {
         Ok(l) => l,
         Err(_) => TcpListener::bind("0.0.0.0:0")
@@ -126,10 +225,13 @@ pub async fn start_lan_server(static_root: PathBuf, version: &str) -> Result<Lan
     let lan_ip = detect_lan_ip();
 
     let state = Arc::new(HubState {
+        app,
         static_root,
         lan_ip,
         port,
         version: version.to_string(),
+        os_name: os_name.to_string(),
+        config: Mutex::new(config),
         clients: Mutex::new(HashMap::new()),
     });
 
@@ -148,9 +250,8 @@ pub async fn start_lan_server(static_root: PathBuf, version: &str) -> Result<Lan
                         Ok((stream, peer_addr)) => {
                             let st = Arc::clone(&accept_state);
                             let srx = accept_shutdown_tx.subscribe();
-                            let stx = accept_shutdown_tx.clone();
                             tokio::spawn(async move {
-                                let _ = handle_connection(stream, peer_addr, st, srx, stx).await;
+                                let _ = handle_connection(stream, peer_addr, st, srx).await;
                             });
                         }
                         Err(_) => {
@@ -165,17 +266,17 @@ pub async fn start_lan_server(static_root: PathBuf, version: &str) -> Result<Lan
     Ok(LanServerHandle { state, shutdown_tx })
 }
 
-struct HttpRequest {
+struct ParsedHeaders {
     method: String,
-    raw_path: String,
     path: String,
     query: HashMap<String, String>,
-    body: Vec<u8>,
+    headers: HashMap<String, String>,
+    initial_body: Vec<u8>,
 }
 
-async fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+async fn read_headers(stream: &mut TcpStream) -> Option<ParsedHeaders> {
     let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 2048];
+    let mut tmp = [0u8; 4096];
     let header_end = loop {
         let n = stream.read(&mut tmp).await.ok()?;
         if n == 0 {
@@ -197,45 +298,62 @@ async fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     let method = parts.next()?.to_uppercase();
     let raw_target = parts.next()?.to_string();
 
-    let mut content_len = 0usize;
+    let mut headers = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse::<usize>().unwrap_or(0).min(MAX_SIGNAL_BYTES + 4096);
-            }
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
 
-    let body_start = header_end + 4;
-    let mut body = buf[body_start..].to_vec();
+    let (path_slice, qs_slice) = raw_target.split_once('?').unwrap_or((&raw_target, ""));
+    let decoded_path = percent_decode(path_slice);
+    let query = parse_query(qs_slice);
+    let initial_body = buf[(header_end + 4)..].to_vec();
+
+    Some(ParsedHeaders {
+        method,
+        path: decoded_path,
+        query,
+        headers,
+        initial_body,
+    })
+}
+
+async fn read_bounded_body(
+    stream: &mut TcpStream,
+    req: &ParsedHeaders,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let content_len = req
+        .headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_len > limit {
+        return Err("Payload too large".to_string());
+    }
+    let mut body = req.initial_body.clone();
+    let mut tmp = [0u8; 4096];
     while body.len() < content_len {
         let need = (content_len - body.len()).min(tmp.len());
-        let n = stream.read(&mut tmp[..need]).await.ok()?;
+        let n = stream
+            .read(&mut tmp[..need])
+            .await
+            .map_err(|e| format!("Read error: {e}"))?;
         if n == 0 {
             break;
         }
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_len);
-
-    let (path, qs) = raw_target.split_once('?').unwrap_or((&raw_target, ""));
-    let decoded_path = percent_decode(path);
-    let query = parse_query(qs);
-
-    Some(HttpRequest {
-        method,
-        raw_path: raw_target,
-        path: decoded_path,
-        query,
-        body,
-    })
+    Ok(body)
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn percent_decode(input: &str) -> String {
+pub fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -255,6 +373,19 @@ fn percent_decode(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -278,24 +409,11 @@ fn parse_query(qs: &str) -> HashMap<String, String> {
     map
 }
 
-#[derive(Deserialize)]
-struct SignalPayload {
-    from: String,
-    #[serde(rename = "fromName", default)]
-    from_name: String,
-    to: String,
-    payload: serde_json::Value,
-}
-
-#[derive(Deserialize)]
-struct RenamePayload {
-    id: String,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct LeavePayload {
-    id: String,
+fn escape_html_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 async fn write_response(
@@ -324,13 +442,16 @@ async fn write_json(stream: &mut TcpStream, status: &str, val: &serde_json::Valu
         stream,
         status,
         "application/json; charset=utf-8",
-        &[("Cache-Control", "no-store")],
+        &[
+            ("Cache-Control", "no-store"),
+            ("Access-Control-Allow-Origin", "*"),
+        ],
         &body,
     )
     .await
 }
 
-fn resolve_safe_path(root: &Path, req_path: &str) -> Option<PathBuf> {
+fn resolve_static_path(root: &Path, req_path: &str) -> Option<PathBuf> {
     let trimmed = req_path.trim_start_matches('/');
     let rel = if trimmed.is_empty() { "index.html" } else { trimmed };
     let candidate = Path::new(rel);
@@ -339,7 +460,6 @@ fn resolve_safe_path(root: &Path, req_path: &str) -> Option<PathBuf> {
         match comp {
             Component::Normal(seg) => {
                 let s = seg.to_string_lossy();
-                // Block dotfiles (.git, .env, etc.)
                 if s.starts_with('.') {
                     return None;
                 }
@@ -358,22 +478,83 @@ fn resolve_safe_path(root: &Path, req_path: &str) -> Option<PathBuf> {
     Some(canon_full)
 }
 
+#[derive(Deserialize)]
+struct MkdirReq {
+    #[serde(default = "default_root")]
+    path: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RenameReq {
+    path: String,
+    #[serde(rename = "newName")]
+    new_name: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteReq {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct HelloReq {
+    id: String,
+    name: String,
+    url: String,
+    #[serde(default)]
+    os: String,
+}
+
+fn default_root() -> String {
+    "/".to_string()
+}
+
+fn snapshot_config(state: &HubState) -> SharedConfig {
+    let c = state.config.lock().unwrap();
+    SharedConfig {
+        device_id: c.device_id.clone(),
+        device_name: c.device_name.clone(),
+        share_dir: c.share_dir.clone(),
+        perms: c.perms.clone(),
+    }
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     state: Arc<HubState>,
     mut shutdown_rx: watch::Receiver<bool>,
-    shutdown_tx: watch::Sender<bool>,
 ) -> std::io::Result<()> {
-    let req = match read_request(&mut stream).await {
+    let req = match read_headers(&mut stream).await {
         Some(r) => r,
         None => return Ok(()),
     };
-    let is_loopback = peer_addr.ip().is_loopback();
 
-    // API routes
+    if req.method == "OPTIONS" {
+        return write_response(
+            &mut stream,
+            "204 No Content",
+            "text/plain",
+            &[
+                ("Access-Control-Allow-Origin", "*"),
+                ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+                ("Access-Control-Allow-Headers", "Content-Type, X-Fero-Sha256, X-Fero-From"),
+            ],
+            b"",
+        )
+        .await;
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/__fero/ping") => {
+        ("GET", "/api/info") | ("GET", "/__fero/ping") => {
+            let cfg = snapshot_config(&state);
+            let share_name = cfg
+                .share_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Fero")
+                .to_string();
             return write_json(
                 &mut stream,
                 "200 OK",
@@ -381,23 +562,29 @@ async fn handle_connection(
                     "ok": true,
                     "app": "fero",
                     "version": state.version,
-                    "native": true,
+                    "id": cfg.device_id,
+                    "name": cfg.device_name,
+                    "os": state.os_name,
                     "lanUrl": state.lan_url(),
+                    "port": state.port,
+                    "shareDirName": share_name,
+                    "perms": cfg.perms,
                     "clientCount": state.client_count()
                 }),
             )
             .await;
         }
-        ("GET", "/__fero/events") => {
-            let id = req.query.get("id").cloned().unwrap_or_default();
+        ("GET", "/api/events") => {
+            let id = req
+                .query
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| format!("guest-{}", now_millis()));
             let name = req
                 .query
                 .get("name")
                 .cloned()
-                .unwrap_or_else(|| "Device".to_string());
-            if id.is_empty() {
-                return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Missing id" })).await;
-            }
+                .unwrap_or_else(|| format!("Browser ({})", peer_addr.ip()));
             let (tx, mut rx) = mpsc::unbounded_channel::<String>();
             {
                 let mut map = state.clients.lock().unwrap();
@@ -405,21 +592,20 @@ async fn handle_connection(
                     id.clone(),
                     HubClient {
                         name: name.chars().take(64).collect(),
-                        is_host: is_loopback,
                         tx,
                     },
                 );
             }
-
-            let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+            let cfg = snapshot_config(&state);
+            let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
             stream.write_all(sse_hdr.as_bytes()).await?;
             let ready = format!(
                 "event: ready\ndata: {}\n\n",
                 json!({
+                    "hostName": cfg.device_name,
+                    "hostId": cfg.device_id,
                     "lanUrl": state.lan_url(),
-                    "isHost": is_loopback,
-                    "peers": state.peers_json(),
-                    "native": true
+                    "peers": state.peers_json()
                 })
             );
             stream.write_all(ready.as_bytes()).await?;
@@ -454,63 +640,425 @@ async fn handle_connection(
             state.broadcast_peers();
             return Ok(());
         }
-        ("POST", "/__fero/signal") => {
-            if req.body.len() > MAX_SIGNAL_BYTES {
-                return write_json(&mut stream, "413 Payload Too Large", &json!({ "error": "Signal too large" })).await;
-            }
-            let parsed: SignalPayload = match serde_json::from_slice(&req.body) {
+        ("POST", "/api/hello") => {
+            let body = match read_bounded_body(&mut stream, &req, MAX_JSON_BYTES).await {
+                Ok(b) => b,
+                Err(e) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": e })).await,
+            };
+            let parsed: HelloReq = match serde_json::from_slice(&body) {
                 Ok(p) => p,
                 Err(_) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Invalid JSON" })).await,
             };
-            let frame = format!(
-                "event: signal\ndata: {}\n\n",
-                json!({ "from": parsed.from, "fromName": parsed.from_name, "payload": parsed.payload })
+            let _ = state.app.emit(
+                "fero://peer-hello",
+                PeerHelloEvent {
+                    id: parsed.id,
+                    name: parsed.name,
+                    url: parsed.url,
+                    os: if parsed.os.is_empty() {
+                        "Device".to_string()
+                    } else {
+                        parsed.os
+                    },
+                },
             );
-            let delivered = {
-                let map = state.clients.lock().unwrap();
-                if let Some(target) = map.get(&parsed.to) {
-                    target.tx.send(frame).is_ok()
-                } else {
-                    false
+            let cfg = snapshot_config(&state);
+            return write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "id": cfg.device_id,
+                    "name": cfg.device_name,
+                    "os": state.os_name,
+                    "lanUrl": state.lan_url(),
+                    "perms": cfg.perms
+                }),
+            )
+            .await;
+        }
+        ("GET", "/api/files") => {
+            let cfg = snapshot_config(&state);
+            if !cfg.perms.browse {
+                return write_json(&mut stream, "403 Forbidden", &json!({ "error": "Browsing is turned off on this device." })).await;
+            }
+            let rel = req.query.get("path").map(|s| s.as_str()).unwrap_or("/");
+            match list_dir(&cfg.share_dir, rel).await {
+                Ok(entries) => {
+                    let root_name = cfg
+                        .share_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Fero");
+                    return write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({ "path": rel, "rootName": root_name, "entries": entries, "perms": cfg.perms }),
+                    )
+                    .await;
                 }
+                Err(e) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": e })).await,
+            }
+        }
+        ("GET", "/api/download") | ("GET", "/api/preview") => {
+            let cfg = snapshot_config(&state);
+            if !cfg.perms.browse {
+                return write_json(&mut stream, "403 Forbidden", &json!({ "error": "Browsing is turned off on this device." })).await;
+            }
+            let rel = match req.query.get("path") {
+                Some(p) => p.as_str(),
+                None => return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Missing path" })).await,
             };
-            if !delivered {
-                return write_json(&mut stream, "404 Not Found", &json!({ "error": "Peer not connected" })).await;
+            let (full, _) = match safe_join_existing(&cfg.share_dir, rel) {
+                Ok(r) => r,
+                Err(e) => return write_json(&mut stream, "404 Not Found", &json!({ "error": e })).await,
+            };
+            if !full.is_file() {
+                return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Not a file" })).await;
             }
-            return write_json(&mut stream, "200 OK", &json!({ "ok": true })).await;
-        }
-        ("POST", "/__fero/rename") => {
-            if let Ok(p) = serde_json::from_slice::<RenamePayload>(&req.body) {
-                let mut map = state.clients.lock().unwrap();
-                if let Some(c) = map.get_mut(&p.id) {
-                    c.name = p.name.chars().take(64).collect();
+            let meta = tokio::fs::metadata(&full).await?;
+            let size = meta.len();
+            let file_name = full
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let mime = mime_for_path(&full);
+            let is_download = req.path == "/api/download";
+            let safe_disp_name = sanitize_segment(&file_name).replace('"', "'");
+            let disp = if is_download {
+                format!("attachment; filename=\"{safe_disp_name}\"")
+            } else {
+                format!("inline; filename=\"{safe_disp_name}\"")
+            };
+            let extra_sandbox = if !is_download && (mime.contains("html") || mime.contains("svg")) {
+                "Content-Security-Policy: sandbox\r\n"
+            } else {
+                ""
+            };
+
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {size}\r\nContent-Disposition: {disp}\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n{extra_sandbox}Connection: close\r\n\r\n"
+            );
+            stream.write_all(hdr.as_bytes()).await?;
+
+            let mut file = tokio::fs::File::open(&full).await?;
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+            let mut sent: u64 = 0;
+            let started = Instant::now();
+            let mut last_emit = Instant::now();
+            let tx_id = next_tx_id("tx-dl");
+            let created_at = now_millis();
+            let peer_label = req
+                .query
+                .get("from")
+                .cloned()
+                .unwrap_or_else(|| format!("{}", peer_addr.ip()));
+
+            loop {
+                let n = file.read(&mut buf).await?;
+                if n == 0 {
+                    break;
                 }
-                drop(map);
-                state.broadcast_peers();
-            }
-            return write_json(&mut stream, "200 OK", &json!({ "ok": true })).await;
-        }
-        ("POST", "/__fero/leave") => {
-            if let Ok(p) = serde_json::from_slice::<LeavePayload>(&req.body) {
-                let mut map = state.clients.lock().unwrap();
-                let removed = map.remove(&p.id).is_some();
-                drop(map);
-                if removed {
-                    state.broadcast_peers();
+                if stream.write_all(&buf[..n]).await.is_err() {
+                    if is_download {
+                        state.emit_transfer(&TransferProgress {
+                            id: tx_id,
+                            dir: "up".to_string(),
+                            peer_name: peer_label,
+                            name: file_name,
+                            size,
+                            transferred: sent,
+                            status: "failed".to_string(),
+                            speed_bps: 0.0,
+                            sha256: None,
+                            saved_path: None,
+                            error: Some("Connection closed".to_string()),
+                            created_at,
+                        });
+                    }
+                    return Ok(());
+                }
+                sent += n as u64;
+                if is_download && last_emit.elapsed() >= Duration::from_millis(140) {
+                    last_emit = Instant::now();
+                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                    state.emit_transfer(&TransferProgress {
+                        id: tx_id.clone(),
+                        dir: "up".to_string(),
+                        peer_name: peer_label.clone(),
+                        name: file_name.clone(),
+                        size,
+                        transferred: sent,
+                        status: "active".to_string(),
+                        speed_bps: sent as f64 / elapsed,
+                        sha256: None,
+                        saved_path: None,
+                        error: None,
+                        created_at,
+                    });
                 }
             }
-            return write_json(&mut stream, "200 OK", &json!({ "ok": true })).await;
-        }
-        ("POST", "/__fero/shutdown") => {
-            if !is_loopback {
-                return write_json(&mut stream, "403 Forbidden", &json!({ "error": "Host only" })).await;
+            let _ = stream.flush().await;
+            if is_download {
+                let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                state.emit_transfer(&TransferProgress {
+                    id: tx_id,
+                    dir: "up".to_string(),
+                    peer_name: peer_label,
+                    name: file_name,
+                    size,
+                    transferred: sent,
+                    status: "done".to_string(),
+                    speed_bps: sent as f64 / elapsed,
+                    sha256: None,
+                    saved_path: None,
+                    error: None,
+                    created_at,
+                });
             }
-            let _ = write_json(&mut stream, "200 OK", &json!({ "ok": true, "stopping": true })).await;
-            let _ = shutdown_tx.send(true);
             return Ok(());
         }
+        ("POST", "/api/upload") => {
+            let cfg = snapshot_config(&state);
+            if !cfg.perms.upload {
+                return write_json(&mut stream, "403 Forbidden", &json!({ "error": "Uploads are turned off on this device." })).await;
+            }
+            let rel_dir = req.query.get("dir").map(|s| s.as_str()).unwrap_or("/");
+            let raw_name = req.query.get("name").map(|s| s.as_str()).unwrap_or("file");
+            let from_peer = req
+                .query
+                .get("from")
+                .cloned()
+                .or_else(|| req.headers.get("x-fero-from").map(|v| percent_decode(v)))
+                .unwrap_or_else(|| format!("{}", peer_addr.ip()));
+            let expected_sha = req.headers.get("x-fero-sha256").cloned();
+            let content_len = req
+                .headers
+                .get("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+
+            let (dest_dir, norm_dir) = match ensure_subdir(&cfg.share_dir, rel_dir).await {
+                Ok(d) => d,
+                Err(e) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": e })).await,
+            };
+
+            let (final_path, final_name) = unique_dest_path(&dest_dir, raw_name);
+            let tmp_path = dest_dir.join(format!(".fero-part-{}", now_millis()));
+            let mut file = match tokio::fs::File::create(&tmp_path).await {
+                Ok(f) => f,
+                Err(e) => return write_json(&mut stream, "500 Internal Server Error", &json!({ "error": format!("Create failed: {e}") })).await,
+            };
+
+            let tx_id = next_tx_id("tx-up");
+            let created_at = now_millis();
+            let started = Instant::now();
+            let mut last_emit = Instant::now();
+            let mut hasher = Sha256::new();
+            let mut received: u64 = 0;
+
+            let initial_take = if content_len > 0 {
+                (req.initial_body.len() as u64).min(content_len) as usize
+            } else {
+                req.initial_body.len()
+            };
+            if initial_take > 0 {
+                let slice = &req.initial_body[..initial_take];
+                hasher.update(slice);
+                if file.write_all(slice).await.is_err() {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return write_json(&mut stream, "500 Internal Server Error", &json!({ "error": "Disk write failed" })).await;
+                }
+                received += initial_take as u64;
+            }
+
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+            while received < content_len {
+                let want = ((content_len - received) as usize).min(buf.len());
+                match stream.read(&mut buf[..want]).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        if file.write_all(&buf[..n]).await.is_err() {
+                            let _ = tokio::fs::remove_file(&tmp_path).await;
+                            return write_json(&mut stream, "500 Internal Server Error", &json!({ "error": "Disk write failed" })).await;
+                        }
+                        received += n as u64;
+                        if last_emit.elapsed() >= Duration::from_millis(120) {
+                            last_emit = Instant::now();
+                            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                            state.emit_transfer(&TransferProgress {
+                                id: tx_id.clone(),
+                                dir: "down".to_string(),
+                                peer_name: from_peer.clone(),
+                                name: final_name.clone(),
+                                size: content_len,
+                                transferred: received,
+                                status: "active".to_string(),
+                                speed_bps: received as f64 / elapsed,
+                                sha256: None,
+                                saved_path: None,
+                                error: None,
+                                created_at,
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        state.emit_transfer(&TransferProgress {
+                            id: tx_id,
+                            dir: "down".to_string(),
+                            peer_name: from_peer,
+                            name: final_name,
+                            size: content_len,
+                            transferred: received,
+                            status: "failed".to_string(),
+                            speed_bps: 0.0,
+                            sha256: None,
+                            saved_path: None,
+                            error: Some("Transfer interrupted".to_string()),
+                            created_at,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+            let _ = file.flush().await;
+            drop(file);
+
+            if content_len > 0 && received != content_len {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Incomplete upload" })).await;
+            }
+
+            let sha_hex = hex_encode(&hasher.finalize());
+            if let Some(exp) = expected_sha {
+                if !exp.is_empty() && !exp.eq_ignore_ascii_case(&sha_hex) {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    state.emit_transfer(&TransferProgress {
+                        id: tx_id,
+                        dir: "down".to_string(),
+                        peer_name: from_peer,
+                        name: final_name,
+                        size: received,
+                        transferred: received,
+                        status: "failed".to_string(),
+                        speed_bps: 0.0,
+                        sha256: Some(sha_hex),
+                        saved_path: None,
+                        error: Some("Checksum mismatch".to_string()),
+                        created_at,
+                    });
+                    return write_json(&mut stream, "422 Unprocessable Entity", &json!({ "error": "SHA-256 checksum mismatch" })).await;
+                }
+            }
+
+            if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return write_json(&mut stream, "500 Internal Server Error", &json!({ "error": format!("Save failed: {e}") })).await;
+            }
+
+            let saved_rel = if norm_dir == "/" {
+                format!("/{final_name}")
+            } else {
+                format!("{norm_dir}/{final_name}")
+            };
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            state.emit_transfer(&TransferProgress {
+                id: tx_id,
+                dir: "down".to_string(),
+                peer_name: from_peer,
+                name: final_name.clone(),
+                size: received,
+                transferred: received,
+                status: "done".to_string(),
+                speed_bps: received as f64 / elapsed,
+                sha256: Some(sha_hex.clone()),
+                saved_path: Some(saved_rel.clone()),
+                error: None,
+                created_at,
+            });
+            state.notify_files_changed(&norm_dir);
+
+            return write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "name": final_name,
+                    "path": saved_rel,
+                    "size": received,
+                    "sha256": sha_hex
+                }),
+            )
+            .await;
+        }
+        ("POST", "/api/mkdir") => {
+            let cfg = snapshot_config(&state);
+            if !cfg.perms.upload {
+                return write_json(&mut stream, "403 Forbidden", &json!({ "error": "Folder creation is turned off on this device." })).await;
+            }
+            let body = match read_bounded_body(&mut stream, &req, MAX_JSON_BYTES).await {
+                Ok(b) => b,
+                Err(e) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": e })).await,
+            };
+            let parsed: MkdirReq = match serde_json::from_slice(&body) {
+                Ok(p) => p,
+                Err(_) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Invalid JSON" })).await,
+            };
+            match mkdir_rel(&cfg.share_dir, &parsed.path, &parsed.name).await {
+                Ok(created) => {
+                    state.notify_files_changed(&parsed.path);
+                    return write_json(&mut stream, "200 OK", &json!({ "ok": true, "path": created })).await;
+                }
+                Err(e) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": e })).await,
+            }
+        }
+        ("POST", "/api/rename") => {
+            let cfg = snapshot_config(&state);
+            if !cfg.perms.delete {
+                return write_json(&mut stream, "403 Forbidden", &json!({ "error": "Rename & delete are turned off on this device." })).await;
+            }
+            let body = match read_bounded_body(&mut stream, &req, MAX_JSON_BYTES).await {
+                Ok(b) => b,
+                Err(e) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": e })).await,
+            };
+            let parsed: RenameReq = match serde_json::from_slice(&body) {
+                Ok(p) => p,
+                Err(_) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Invalid JSON" })).await,
+            };
+            match rename_rel(&cfg.share_dir, &parsed.path, &parsed.new_name).await {
+                Ok(new_path) => {
+                    state.notify_files_changed("/");
+                    return write_json(&mut stream, "200 OK", &json!({ "ok": true, "path": new_path })).await;
+                }
+                Err(e) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": e })).await,
+            }
+        }
+        ("POST", "/api/delete") => {
+            let cfg = snapshot_config(&state);
+            if !cfg.perms.delete {
+                return write_json(&mut stream, "403 Forbidden", &json!({ "error": "Rename & delete are turned off on this device." })).await;
+            }
+            let body = match read_bounded_body(&mut stream, &req, MAX_JSON_BYTES).await {
+                Ok(b) => b,
+                Err(e) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": e })).await,
+            };
+            let parsed: DeleteReq = match serde_json::from_slice(&body) {
+                Ok(p) => p,
+                Err(_) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Invalid JSON" })).await,
+            };
+            match delete_rel(&cfg.share_dir, &parsed.path).await {
+                Ok(_) => {
+                    state.notify_files_changed("/");
+                    return write_json(&mut stream, "200 OK", &json!({ "ok": true })).await;
+                }
+                Err(e) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": e })).await,
+            }
+        }
         ("GET", _) | ("HEAD", _) => {
-            let file_path = match resolve_safe_path(&state.static_root, &req.path) {
+            let file_path = match resolve_static_path(&state.static_root, &req.path) {
                 Some(p) => p,
                 None => {
                     return write_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", &[], b"Not Found").await;
@@ -522,26 +1070,22 @@ async fn handle_connection(
                 Err(_) => return write_response(&mut stream, "500 Internal Server Error", "text/plain", &[], b"Read error").await,
             };
             let mime = match file_path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                "webmanifest" => "application/manifest+json; charset=utf-8".to_string(),
                 "js" | "mjs" => "text/javascript; charset=utf-8".to_string(),
                 "svg" => "image/svg+xml".to_string(),
                 "css" => "text/css; charset=utf-8".to_string(),
                 "html" => "text/html; charset=utf-8".to_string(),
                 _ => mime_guess::from_path(&file_path).first_or_octet_stream().to_string(),
             };
-            let cache_hdr = if is_index || req.raw_path.contains("sw.js") {
-                "no-store"
-            } else {
-                "public, max-age=300"
-            };
+            let cache_hdr = if is_index { "no-store" } else { "public, max-age=120" };
             if is_index {
+                let cfg = snapshot_config(&state);
+                let host_attr = escape_html_attr(&cfg.device_name);
+                let url_attr = escape_html_attr(&state.lan_url());
                 let html = String::from_utf8_lossy(&data);
                 let meta = format!(
-                    "  <meta name=\"fero-lan-hub\" content=\"1\">\n  <meta name=\"fero-lan-url\" content=\"{}\">\n  <meta name=\"fero-native\" content=\"1\">\n</head>",
-                    state.lan_url()
+                    "  <meta name=\"fero-guest\" content=\"1\">\n  <meta name=\"fero-host-name\" content=\"{host_attr}\">\n  <meta name=\"fero-lan-url\" content=\"{url_attr}\">\n</head>"
                 );
-                let injected = html.replacen("</head>", &meta, 1);
-                data = injected.into_bytes();
+                data = html.replacen("</head>", &meta, 1).into_bytes();
             }
             if req.method == "HEAD" {
                 let hdr = format!(
