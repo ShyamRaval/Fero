@@ -33,7 +33,7 @@ import urllib.parse
 import webbrowser
 from pathlib import Path
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 MAX_SIGNAL_BYTES = 65536
 KEEPALIVE_SEC = 4.0
 
@@ -454,6 +454,14 @@ def main() -> int:
     args = parser.parse_args()
 
     root_dir = Path(__file__).resolve().parent
+    if not (root_dir / "index.html").is_file():
+        print(
+            "Error: index.html was not found next to lan-hub.py.\n"
+            "Extract the full Fero folder (https://github.com/ShyamRaval/Fero/archive/refs/heads/main.zip)\n"
+            "and run lan-hub.py from inside it.",
+            file=sys.stderr,
+        )
+        return 1
     lan_ip = detect_lan_ip()
 
     # Placeholder state to construct handler, then fill real bound port

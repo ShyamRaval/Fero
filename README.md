@@ -25,11 +25,15 @@ Built with pure HTML, CSS, and vanilla ES Modules — zero runtime dependencies,
   - 17-byte binary chunk headers (zero base64 overhead), `bufferedAmount` backpressure control, pause/resume/cancel, and streaming incremental SHA-256 integrity verification (with a pure-JS fallback when `crypto.subtle` is unavailable on plain HTTP LAN).
   - Granular **Peer Permissions** (browse, upload, delete/rename — delete is off by default).
 - **Installable Offline-First PWA**
-  - Versioned Service Worker precache (`sw.js`, `fero-shell-v1.2.0`), `manifest.webmanifest`, standalone icons, OS Share Target handler (Android Chrome), offline indicator, and update reload prompt.
+  - Versioned Service Worker precache (`sw.js`, `fero-shell-v1.2.1`), `manifest.webmanifest`, standalone icons, OS Share Target handler (Android Chrome), offline indicator, and update reload prompt.
 
 ## Offline Wi-Fi Hub (`lan-hub.py`)
 
-When you want automatic Wi-Fi discovery without cameras or typing pairing codes, run from the Fero folder on one device (laptop, desktop, or Android Termux):
+Browsers block websites from executing local scripts directly, so to start automatic Wi-Fi discovery (no cameras or codes), extract the Fero folder on one device and launch it with one double-click:
+
+- **Windows:** double-click `Start Fero LAN.bat`
+- **macOS:** double-click `Start Fero LAN.command`
+- **Linux / Android Termux:** run `./start-fero-lan.sh` or:
 
 ```bash
 python3 lan-hub.py
@@ -47,7 +51,7 @@ Run only on a trusted local Wi-Fi or hotspot. File data never passes through `la
 
 Developer Mode is intentionally hidden out of reach for everyday users.
 
-- **To unlock:** Open **Settings → About Fero** and tap/click the version label (`v1.2.0`) **7 times**.
+- **To unlock:** Open **Settings → About Fero** and tap/click the version label (`v1.2.1`) **7 times**.
 - **Includes:** Logs (JSONL export), Transport & SDP (`getStats()`, sparkline, `PING`), Tuning & Bench (**Allow internet / cross-network pairing (STUN)** toggle, chunk size, backpressure, fault injection, 1 MB / 5 MB benchmark), Storage & PWA inspector, and Browser Capabilities matrix.
 - **To lock & hide again:** Click **Hide** in the Developer Mode header (restores Offline / LAN-only mode).
 

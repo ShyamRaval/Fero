@@ -329,10 +329,29 @@ export function openConnectModal({
           el('span', null, 'Scan QR or paste a link')
         )
       ),
-      !isLan ? el('p', { class: 'hint', style: { margin: '2px 0 0', textAlign: 'center' } },
-        'Works offline on Wi-Fi/hotspot with no server. For 1-tap Wi-Fi scanning without cameras, run ',
-        el('a', { href: './lan-hub.py', download: 'lan-hub.py', style: { fontWeight: 600 } }, 'lan-hub.py'),
-        ' (closes automatically when your tab closes).'
+      !isLan ? el('div', { class: 'callout', style: { flexDirection: 'column', gap: '6px', alignItems: 'stretch' } },
+        el('div', { style: { fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' } },
+          'Browsers cannot run local scripts directly, or auto-scan Wi-Fi without one. For 1-tap Wi-Fi discovery (no camera or codes), download the Fero folder and run the double-click launcher or:'
+        ),
+        el('div', { class: 'row-inline', style: { justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' } },
+          el('code', { class: 'mono', style: { fontSize: 'var(--text-xs)' } }, 'python3 lan-hub.py'),
+          el('div', { class: 'row-inline', style: { gap: '4px' } },
+            el('button', {
+              type: 'button',
+              class: 'btn btn-secondary btn-sm',
+              onClick: async () => {
+                await copyText('python3 lan-hub.py');
+                onToast('Command copied', 'ok');
+              },
+            }, icon('copy', 12), 'Copy'),
+            el('a', {
+              href: 'https://github.com/ShyamRaval/Fero/archive/refs/heads/main.zip',
+              target: '_blank',
+              rel: 'noopener',
+              class: 'btn btn-ghost btn-sm',
+            }, icon('download', 12), 'Get ZIP')
+          )
+        )
       ) : null
     );
     contentEl.appendChild(pairSection);
