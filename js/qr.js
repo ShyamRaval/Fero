@@ -458,7 +458,7 @@ export function createQrSvgElement(text, margin = 2) {
   }
   const path = document.createElementNS(ns, 'path');
   path.setAttribute('d', d);
-  path.setAttribute('fill', '#11161d');
+  path.setAttribute('fill', '#000000');
   svg.appendChild(path);
 
   return { svg, version: qr.version, size: qr.size, byteLength: qr.byteLength };

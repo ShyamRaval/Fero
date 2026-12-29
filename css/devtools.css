@@ -112,9 +112,9 @@
 }
 
 .chip-btn.active {
-  background: var(--accent-soft);
+  background: var(--accent);
   border-color: var(--accent);
-  color: var(--accent-text);
+  color: var(--accent-ink);
 }
 
 .log-stream {

@@ -20,8 +20,8 @@ const NOUNS = [
   'Sparrow', 'Swift', 'Tern', 'Trail', 'Wren', 'Zenith',
 ];
 
-// Clean, high-contrast, non-neon accent hues (avoiding purple)
-const AVATAR_HUES = [184, 198, 162, 146, 28, 16, 210, 42, 174, 192];
+// Sleek monochrome graphite palette matching black & white theme
+const AVATAR_SHADES = ['#18181b', '#27272a', '#3f3f46', '#111111', '#262626', '#333333', '#1f1f1f', '#404040'];
 
 const TAG_CHARS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // omits confusing 0/O/1/I
 
@@ -56,8 +56,7 @@ export function generateDeviceName(seed = null) {
 }
 
 export function deviceColor(seed) {
-  const h = AVATAR_HUES[hashStr(String(seed || 'fero')) % AVATAR_HUES.length];
-  return `hsl(${h} 58% 38%)`;
+  return AVATAR_SHADES[hashStr(String(seed || 'fero')) % AVATAR_SHADES.length];
 }
 
 export function deviceInitials(name) {

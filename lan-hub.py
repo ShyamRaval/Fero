@@ -33,7 +33,7 @@ import urllib.parse
 import webbrowser
 from pathlib import Path
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 MAX_SIGNAL_BYTES = 65536
 KEEPALIVE_SEC = 4.0
 

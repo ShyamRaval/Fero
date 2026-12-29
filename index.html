@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Fero — Serverless File Explorer &amp; P2P Share</title>
   <meta name="description" content="Explore, preview, and share files directly between any devices with no backend. Offline-capable Progressive Web App with WebRTC P2P transfer, local Vault, and Developer Mode.">
-  <meta name="theme-color" content="#0b6b74" id="meta-theme-color">
+  <meta name="theme-color" content="#0a0a0a" id="meta-theme-color">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Fero">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
@@ -23,7 +23,7 @@
     <!-- Top Header -->
     <header class="app-header">
       <div class="brand-group">
-        <img src="./icons/icon.svg" alt="Fero logo" class="brand-mark" width="30" height="30">
+        <img src="./icons/icon.svg" alt="Fero logo" class="brand-mark" width="28" height="28">
         <h1 class="brand-name">Fero</h1>
         <span class="offline-chip hidden" id="offline-chip" title="Working offline from cache">Offline</span>
       </div>
@@ -48,13 +48,13 @@
           <span class="badge-count hidden" id="transfer-badge">0</span>
         </button>
         <button type="button" class="header-btn icon-only" id="btn-theme" title="Toggle light/dark theme" aria-label="Toggle theme"></button>
-        <button type="button" class="header-btn icon-only" id="btn-settings" title="Settings &amp; sharing permissions" aria-label="Settings"></button>
+        <button type="button" class="header-btn icon-only hide-xs" id="btn-settings" title="Settings &amp; sharing permissions" aria-label="Settings"></button>
       </div>
     </header>
 
-    <!-- Service Worker Update Banner -->
+    <!-- Service Worker / Release Update Banner -->
     <div class="update-banner hidden" id="update-banner" role="status">
-      <span>A new version of Fero is ready.</span>
+      <span id="update-banner-text">A new version of Fero is ready.</span>
       <button type="button" class="btn btn-primary btn-sm" id="btn-sw-reload">Reload</button>
       <button type="button" class="btn btn-ghost btn-sm" id="btn-sw-dismiss">Later</button>
     </div>
@@ -63,7 +63,7 @@
     <div class="mobile-pane-switch">
       <div class="segmented" role="tablist" aria-label="Choose device pane">
         <button type="button" class="active" id="mob-tab-local" role="tab" aria-selected="true">This Device</button>
-        <button type="button" id="mob-tab-remote" role="tab" aria-selected="false">Remote Peer</button>
+        <button type="button" id="mob-tab-remote" role="tab" aria-selected="false">Remote Peers</button>
       </div>
     </div>
 
@@ -115,8 +115,9 @@
         <!-- Vertical Splitter -->
         <div class="pane-splitter" id="pane-splitter" role="separator" aria-orientation="vertical" aria-label="Resize panes"></div>
 
-        <!-- Right Pane: Remote Peer -->
-        <section class="pane" id="pane-remote" aria-label="Files on remote peer">
+        <!-- Right Pane: Remote Peers -->
+        <section class="pane" id="pane-remote" aria-label="Files on remote peers">
+          <div class="peer-tabs-strip hidden" id="remote-peer-tabs" role="tablist" aria-label="Connected peers"></div>
           <div class="pane-header">
             <div class="pane-title-group">
               <span class="pane-label" id="remote-pane-title">Remote Peer</span>

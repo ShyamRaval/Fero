@@ -1,4 +1,4 @@
-/* Fero Main Application Bootstrap & Orchestration */
+/* Fero Main Application Bootstrap & Multi-Peer Orchestration */
 import {
   el, clearEl, uid, formatBytes, normalizePath, joinPath, parentPath,
   sanitizeName, downloadBlob, clamp,
@@ -6,8 +6,7 @@ import {
 import { logger } from './logger.js';
 import { VaultStorage, LocalFolderAdapter, drainShareTargetInbox } from './storage.js';
 import { buildZipBlob } from './zip.js';
-import { PeerTransport } from './transport.js';
-import { PeerProtocol } from './protocol.js';
+import { PeerManager } from './peers.js';
 import { icon } from './ui/icons.js';
 import { renderExplorerBody, renderBreadcrumbs } from './ui/explorer.js';
 import { openPreviewModal } from './ui/preview.js';
@@ -15,9 +14,12 @@ import { openConnectModal } from './ui/connect.js';
 import { renderTransfersList } from './ui/transfers.js';
 import { DevToolsPanel } from './ui/devtools.js';
 import { generateDeviceName } from './names.js';
+import {
+  isNativeRuntime, isTauriDesktop, checkForAppUpdate, installTauriUpdate, RELEASE_LATEST_PAGE,
+} from './updater.js';
 
 const SETTINGS_KEY = 'fero-settings-v1';
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.3.0';
 const GENERIC_OLD_NAMES = new Set(['iPhone', 'iPad', 'Android Device', 'Mac', 'Windows PC', 'Linux PC', 'My Device']);
 
 function loadSettings() {
@@ -26,7 +28,8 @@ function loadSettings() {
     deviceId: newId,
     deviceName: generateDeviceName(newId),
     deviceNameCustomized: false,
-    theme: 'system', // system | light | dark
+    theme: 'dark', // dark (default obsidian monochrome) | light | system
+    autoCheckUpdates: isNativeRuntime(), // native defaults ON; pure PWA uses Service Worker updates
     devUnlocked: false,
     devMode: false,
     usePublicStun: false,
@@ -52,7 +55,6 @@ function loadSettings() {
       perms: { ...defaults.perms, ...(parsed.perms || {}) },
       tuning: { ...defaults.tuning, ...(parsed.tuning || {}) },
     };
-    // Upgrade untouched generic OS labels from v1.0.x to a memorable unique name
     if (!merged.deviceNameCustomized && (!merged.deviceName || GENERIC_OLD_NAMES.has(merged.deviceName))) {
       merged.deviceName = generateDeviceName(merged.deviceId);
     }
@@ -86,7 +88,7 @@ function applyTheme() {
     : pref;
   document.documentElement.dataset.theme = resolved;
   const meta = document.getElementById('meta-theme-color');
-  if (meta) meta.setAttribute('content', resolved === 'dark' ? '#171b21' : '#0b6b74');
+  if (meta) meta.setAttribute('content', resolved === 'dark' ? '#0a0a0a' : '#fafafa');
   const btn = document.getElementById('btn-theme');
   if (btn) {
     clearEl(btn);
@@ -124,21 +126,13 @@ const state = {
   localView: 'list',
   localSelected: new Set(),
 
-  remotePath: '/',
-  remoteEntries: [],
-  remoteLoading: false,
-  remoteError: null,
-  remoteSearch: '',
-  remoteSort: 'name:asc',
-  remoteView: 'list',
-  remoteSelected: new Set(),
-  remoteSourceLabel: 'Peer Shelf',
-
   mobilePane: 'local',
   transfersDrawerOpen: false,
   transfersBodyEl: null,
   deferredInstallPrompt: null,
   waitingSwWorker: null,
+  availableRelease: null,
+  updateBannerMode: null, // 'sw' | 'release'
   draggedLocalEntry: null,
 };
 
@@ -149,28 +143,25 @@ function getActiveLocalSource() {
   return { adapter: vault, label: 'Vault', writable: true };
 }
 
-const transport = new PeerTransport(() => ({
-  deviceId: settings.deviceId,
-  deviceName: settings.deviceName,
-  iceServers: getEffectiveIceServers(),
-  compressSignal: settings.compressSignal,
-  highWaterMark: settings.tuning.highWaterMark,
-}));
-
-const protocol = new PeerProtocol(transport, {
+const peerManager = new PeerManager({
+  getConfig: () => ({
+    deviceId: settings.deviceId,
+    deviceName: settings.deviceName,
+    iceServers: getEffectiveIceServers(),
+    compressSignal: settings.compressSignal,
+    highWaterMark: settings.tuning.highWaterMark,
+  }),
   getLocalSource: getActiveLocalSource,
   vault,
   getSettings: () => settings,
   onEvent: (eventName, payload) => {
     if (eventName === 'peer-info') {
       updateConnectionUI();
-      if (payload) {
-        state.remotePath = '/';
-        state.remoteSelected.clear();
-        refreshRemote();
+      if (payload?.info && payload.session === peerManager.getActiveSession()) {
+        payload.session.path = '/';
+        payload.session.selected.clear();
+        refreshRemote(payload.session);
       } else {
-        state.remoteEntries = [];
-        state.remoteSelected.clear();
         renderRemotePane();
       }
     } else if (eventName === 'transfers') {
@@ -180,9 +171,11 @@ const protocol = new PeerProtocol(transport, {
       }
     } else if (eventName === 'local-changed') {
       refreshLocal();
-      protocol.notifyLocalChanged(payload || '/');
+      peerManager.notifyLocalChanged(payload?.path || '/', payload?.session?.key || null);
     } else if (eventName === 'remote-changed') {
-      if (transport.isOpen) refreshRemote();
+      if (payload?.session && payload.session === peerManager.getActiveSession()) {
+        refreshRemote(payload.session);
+      }
     } else if (eventName === 'download-ready') {
       downloadBlob(payload.blob, payload.name);
       showToast(`Downloaded "${payload.name}"`, 'ok');
@@ -191,9 +184,9 @@ const protocol = new PeerProtocol(transport, {
 });
 
 const devtools = new DevToolsPanel(document.getElementById('devtools-dock'), {
-  transport,
-  protocol,
+  peerManager,
   vault,
+  appVersion: APP_VERSION,
   getSettings: () => settings,
   updateTuning: (patch) => {
     if ('compressSignal' in patch) settings.compressSignal = patch.compressSignal;
@@ -212,11 +205,11 @@ const devtools = new DevToolsPanel(document.getElementById('devtools-dock'), {
   onToast: showToast,
 });
 
-/* Transfer Handlers */
+/* Transfer Handlers (routed by peerKey + transfer id) */
 const transferHandlers = {
-  onPause: (id) => protocol.pauseTransfer(id),
-  onResume: (id) => protocol.resumeTransfer(id),
-  onCancel: (id) => protocol.cancelTransfer(id),
+  onPause: (peerKey, id) => peerManager.pauseTransfer(peerKey, id),
+  onResume: (peerKey, id) => peerManager.resumeTransfer(peerKey, id),
+  onCancel: (peerKey, id) => peerManager.cancelTransfer(peerKey, id),
   onLocate: async (vaultPath) => {
     closeTransfersDrawer();
     state.localSource = 'vault';
@@ -283,30 +276,28 @@ async function refreshLocal() {
   }
 }
 
-async function refreshRemote() {
-  if (!transport.isOpen) {
-    state.remoteEntries = [];
-    state.remoteError = null;
+async function refreshRemote(session = peerManager.getActiveSession()) {
+  if (!session || !session.transport.isOpen) {
     renderRemotePane();
     return;
   }
-  state.remoteLoading = true;
-  state.remoteError = null;
-  renderRemotePane();
+  session.loading = true;
+  session.error = null;
+  if (session === peerManager.getActiveSession()) renderRemotePane();
   try {
-    const res = await protocol.listRemote(state.remotePath);
-    state.remoteEntries = res.entries || [];
-    state.remoteSourceLabel = res.sourceLabel || 'Shelf';
+    const res = await session.protocol.listRemote(session.path);
+    session.entries = res.entries || [];
+    session.sourceLabel = res.sourceLabel || 'Shelf';
   } catch (err) {
-    state.remoteError = err?.message || String(err);
-    state.remoteEntries = [];
+    session.error = err?.message || String(err);
+    session.entries = [];
   } finally {
-    state.remoteLoading = false;
-    renderRemotePane();
+    session.loading = false;
+    if (session === peerManager.getActiveSession()) renderRemotePane();
   }
 }
 
-/* Render Pane Headers, Selection Bars & Bodies */
+/* Render Pane Headers, Peer Tabs, Selection Bars & Bodies */
 function syncSourceTabs() {
   document.getElementById('src-tab-vault').classList.toggle('active', state.localSource === 'vault');
   document.getElementById('src-tab-folder').classList.toggle('active', state.localSource === 'folder');
@@ -316,6 +307,8 @@ function syncSourceTabs() {
 
 function renderLocalPane() {
   const src = getActiveLocalSource();
+  const connectedCount = peerManager.connectedCount;
+  const anyConnected = connectedCount > 0;
   const actionsEl = document.getElementById('local-header-actions');
   clearEl(actionsEl);
 
@@ -367,7 +360,7 @@ function renderLocalPane() {
     (p) => { state.localPath = p; state.localSelected.clear(); refreshLocal(); }
   );
 
-  // Selection bar
+  // Selection bar (adds "Send to all" when >= 2 peers are connected simultaneously)
   const selBar = document.getElementById('local-sel-bar');
   if (state.localSelected.size > 0) {
     selBar.classList.remove('hidden');
@@ -376,10 +369,15 @@ function renderLocalPane() {
     selBar.appendChild(el('span', null, `${chosen.length} selected`));
     selBar.appendChild(
       el('div', { class: 'selection-actions' },
-        transport.isOpen ? el('button', {
+        anyConnected ? el('button', {
           class: 'btn btn-primary btn-sm',
-          onClick: () => sendLocalEntries(chosen),
+          onClick: () => sendLocalEntries(chosen, peerManager.getActiveSession()),
         }, icon('send', 12), 'Send') : null,
+        connectedCount >= 2 ? el('button', {
+          class: 'btn btn-secondary btn-sm',
+          title: `Send simultaneously to all ${connectedCount} connected peers`,
+          onClick: () => sendLocalEntriesToAll(chosen),
+        }, icon('swap', 12), `Send to all (${connectedCount})`) : null,
         el('button', {
           class: 'btn btn-secondary btn-sm',
           onClick: () => downloadLocalEntries(chosen),
@@ -405,10 +403,10 @@ function renderLocalPane() {
   const [sortBy, sortDir] = state.localSort.split(':');
   const folderEmpty = (state.localSource === 'folder' && !localFolder.isOpen)
     ? el('div', { class: 'empty-state' },
-        el('div', { class: 'empty-icon-wrap accent' }, icon('hardDrive', 24)),
+        el('div', { class: 'empty-icon-wrap' }, icon('hardDrive', 24)),
         el('h2', null, 'Browse a folder on this device'),
         el('p', null, localFolder.supportsNativePicker
-          ? 'Open any local directory to browse, preview, and share its files directly with another device — nothing is uploaded anywhere.'
+          ? 'Open any local directory to browse, preview, and share its files directly with other devices — nothing is uploaded anywhere.'
           : 'Pick a folder from your device to browse and share its files directly. (Your browser uses read-only folder import.)'
         ),
         el('div', { class: 'empty-actions' },
@@ -431,7 +429,7 @@ function renderLocalPane() {
     sortDir,
     viewMode: state.localView,
     selected: state.localSelected,
-    canSend: transport.isOpen,
+    canSend: anyConnected,
     canModify: src.writable,
     isDisconnected: Boolean(folderEmpty),
     emptyState: folderEmpty,
@@ -445,9 +443,9 @@ function renderLocalPane() {
           entry,
           origin: 'local',
           getBlob: () => src.adapter.getFileBlob(entry.path),
-          canSend: transport.isOpen,
+          canSend: anyConnected,
           devMode: settings.devUnlocked && settings.devMode,
-          onSendOrPull: (e) => sendLocalEntries([e]),
+          onSendOrPull: (e) => sendLocalEntries([e], peerManager.getActiveSession()),
           onToast: showToast,
         });
       }
@@ -462,7 +460,7 @@ function renderLocalPane() {
       else paths.forEach((p) => state.localSelected.delete(p));
       renderLocalPane();
     },
-    onPrimaryTransfer: (entry) => sendLocalEntries([entry]),
+    onPrimaryTransfer: (entry) => sendLocalEntries([entry], peerManager.getActiveSession()),
     onDownload: (entry) => downloadLocalEntries([entry]),
     onRename: (entry) => renameLocalEntry(entry),
     onDelete: (entry) => deleteLocalEntries([entry]),
@@ -473,7 +471,6 @@ function renderLocalPane() {
     },
   });
 
-  // Footer
   const totalBytes = state.localEntries.reduce((acc, e) => acc + (e.isDir ? 0 : e.size || 0), 0);
   document.getElementById('local-footer-left').textContent =
     `${state.localEntries.length} ${state.localEntries.length === 1 ? 'item' : 'items'}${totalBytes ? ` · ${formatBytes(totalBytes)}` : ''}`;
@@ -483,13 +480,88 @@ function renderLocalPane() {
       : 'Offline Vault';
 }
 
+function renderPeerTabs() {
+  const strip = document.getElementById('remote-peer-tabs');
+  const connected = peerManager.getConnectedSessions();
+  const active = peerManager.getActiveSession();
+
+  if (connected.length === 0) {
+    strip.classList.add('hidden');
+    clearEl(strip);
+    return;
+  }
+
+  strip.classList.remove('hidden');
+  clearEl(strip);
+  for (const s of connected) {
+    const name = s.remoteInfo?.deviceName || s.peerName || 'Peer';
+    const isAct = active?.key === s.key;
+    strip.appendChild(
+      el('div', {
+        class: `peer-tab${isAct ? ' active' : ''}`,
+        role: 'tab',
+        tabindex: '0',
+        'aria-selected': String(isAct),
+        onClick: (ev) => {
+          if (ev.target.closest('.peer-tab-close')) return;
+          peerManager.setActivePeer(s.key);
+          if (!s.entries.length && !s.loading) refreshRemote(s);
+          renderRemotePane();
+        },
+        onKeydown: (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            peerManager.setActivePeer(s.key);
+            renderRemotePane();
+          }
+        },
+      },
+        el('span', { class: 'peer-tab-dot' }),
+        el('span', { class: 'peer-tab-name', title: name }, name),
+        el('button', {
+          type: 'button',
+          class: 'peer-tab-close',
+          title: `Disconnect ${name}`,
+          'aria-label': `Disconnect ${name}`,
+          onClick: (ev) => {
+            ev.stopPropagation();
+            peerManager.disconnectPeer(s.key);
+          },
+        }, icon('x', 11))
+      )
+    );
+  }
+  strip.appendChild(
+    el('button', {
+      type: 'button',
+      class: 'peer-tab-add',
+      title: 'Connect another device',
+      onClick: () => openConnect(),
+    }, icon('plus', 12), 'Add')
+  );
+}
+
+function syncRemoteToolbarControls(session) {
+  const sEl = document.getElementById('remote-search');
+  const sortEl = document.getElementById('remote-sort');
+  const lv = document.getElementById('remote-view-list');
+  const gv = document.getElementById('remote-view-grid');
+  if (!session) return;
+  if (document.activeElement !== sEl) sEl.value = session.search || '';
+  sortEl.value = session.sort || 'name:asc';
+  lv.classList.toggle('active', session.view !== 'grid');
+  gv.classList.toggle('active', session.view === 'grid');
+}
+
 function renderRemotePane() {
-  const connected = transport.isOpen;
-  const info = protocol.remoteInfo;
+  renderPeerTabs();
+  const session = peerManager.getActiveSession();
+  const connected = Boolean(session && session.transport.isOpen);
+  const info = session?.remoteInfo;
   const perms = info?.perms || { browse: true, upload: true, delete: false };
 
   document.getElementById('remote-pane-title').textContent =
-    connected ? (info?.deviceName || transport.remotePeerName || 'Remote Peer') : 'Remote Peer';
+    connected ? (info?.deviceName || session.peerName || 'Remote Peer') : 'Remote Peers';
 
   const permTag = document.getElementById('remote-perm-tag');
   if (connected) {
@@ -500,6 +572,7 @@ function renderRemotePane() {
   }
 
   document.getElementById('remote-toolbar').classList.toggle('hidden', !connected);
+  if (connected) syncRemoteToolbarControls(session);
 
   const actionsEl = document.getElementById('remote-header-actions');
   clearEl(actionsEl);
@@ -509,7 +582,7 @@ function renderRemotePane() {
         el('button', {
           class: 'btn btn-ghost btn-sm',
           title: 'Create folder on peer',
-          onClick: createNewRemoteFolder,
+          onClick: () => createNewRemoteFolder(session),
         }, icon('folderPlus', 14))
       );
     }
@@ -518,14 +591,14 @@ function renderRemotePane() {
         class: 'btn-icon',
         title: 'Refresh remote shelf',
         'aria-label': 'Refresh remote files',
-        onClick: () => refreshRemote(),
+        onClick: () => refreshRemote(session),
       }, icon('refresh', 14))
     );
     actionsEl.appendChild(
       el('button', {
         class: 'btn btn-ghost btn-sm',
-        title: 'Disconnect peer',
-        onClick: () => transport.disconnect(true),
+        title: 'Disconnect this peer',
+        onClick: () => peerManager.disconnectPeer(session.key),
       }, icon('unlink', 13))
     );
   }
@@ -533,35 +606,35 @@ function renderRemotePane() {
   if (connected) {
     renderBreadcrumbs(
       document.getElementById('remote-breadcrumbs'),
-      state.remoteSourceLabel || 'Peer',
-      state.remotePath,
-      (p) => { state.remotePath = p; state.remoteSelected.clear(); refreshRemote(); }
+      session.sourceLabel || 'Peer',
+      session.path,
+      (p) => { session.path = p; session.selected.clear(); refreshRemote(session); }
     );
   }
 
   const selBar = document.getElementById('remote-sel-bar');
-  if (connected && state.remoteSelected.size > 0) {
+  if (connected && session.selected.size > 0) {
     selBar.classList.remove('hidden');
     clearEl(selBar);
-    const chosen = state.remoteEntries.filter((e) => state.remoteSelected.has(e.path));
+    const chosen = session.entries.filter((e) => session.selected.has(e.path));
     selBar.appendChild(el('span', null, `${chosen.length} selected`));
     selBar.appendChild(
       el('div', { class: 'selection-actions' },
         el('button', {
           class: 'btn btn-primary btn-sm',
-          onClick: () => pullRemoteEntries(chosen, false),
+          onClick: () => pullRemoteEntries(session, chosen, false),
         }, icon('pull', 12), 'Pull to Vault'),
         el('button', {
           class: 'btn btn-secondary btn-sm',
-          onClick: () => pullRemoteEntries(chosen, true),
+          onClick: () => pullRemoteEntries(session, chosen, true),
         }, icon('download', 12), 'Save'),
         perms.delete ? el('button', {
           class: 'btn btn-danger-soft btn-sm',
-          onClick: () => deleteRemoteEntries(chosen),
+          onClick: () => deleteRemoteEntries(session, chosen),
         }, icon('trash', 12)) : null,
         el('button', {
           class: 'btn btn-ghost btn-sm',
-          onClick: () => { state.remoteSelected.clear(); renderRemotePane(); },
+          onClick: () => { session.selected.clear(); renderRemotePane(); },
         }, 'Clear')
       )
     );
@@ -571,9 +644,9 @@ function renderRemotePane() {
 
   const disconnectedState = !connected
     ? el('div', { class: 'empty-state' },
-        el('div', { class: 'empty-icon-wrap accent' }, icon('swap', 24)),
-        el('h2', null, 'Connect a device'),
-        el('p', null, 'Browse another device\'s shared files and send items directly over your local Wi-Fi or across tabs — no backend or account needed.'),
+        el('div', { class: 'empty-icon-wrap' }, icon('swap', 24)),
+        el('h2', null, 'Connect devices'),
+        el('p', null, 'Pair one or multiple devices simultaneously over local Wi-Fi or across tabs — no backend, account, or fees.'),
         el('div', { class: 'empty-actions' },
           el('button', {
             class: 'btn btn-primary',
@@ -583,59 +656,59 @@ function renderRemotePane() {
       )
     : null;
 
-  const [sortBy, sortDir] = state.remoteSort.split(':');
+  const [sortBy, sortDir] = (session?.sort || 'name:asc').split(':');
   renderExplorerBody(document.getElementById('remote-body'), {
     paneType: 'remote',
-    entries: state.remoteEntries,
-    loading: state.remoteLoading,
-    error: state.remoteError,
-    search: state.remoteSearch,
+    entries: session?.entries || [],
+    loading: Boolean(session?.loading),
+    error: session?.error || null,
+    search: session?.search || '',
     sortBy,
     sortDir,
-    viewMode: state.remoteView,
-    selected: state.remoteSelected,
+    viewMode: session?.view || 'list',
+    selected: session?.selected || new Set(),
     canSend: connected,
     canModify: connected && perms.delete,
     isDisconnected: !connected,
     emptyState: disconnectedState,
     onOpen: (entry) => {
       if (entry.isDir) {
-        state.remotePath = entry.path;
-        state.remoteSelected.clear();
-        refreshRemote();
+        session.path = entry.path;
+        session.selected.clear();
+        refreshRemote(session);
       } else {
         openPreviewModal({
           entry,
           origin: 'remote',
-          getRemoteSlice: (maxBytes) => protocol.fetchRemotePreview(entry.path, maxBytes),
+          getRemoteSlice: (maxBytes) => session.protocol.fetchRemotePreview(entry.path, maxBytes),
           canSend: true,
           devMode: settings.devUnlocked && settings.devMode,
-          onSendOrPull: (e) => pullRemoteEntries([e], false),
+          onSendOrPull: (e) => pullRemoteEntries(session, [e], false),
           onToast: showToast,
         });
       }
     },
     onToggleSelect: (p) => {
-      if (state.remoteSelected.has(p)) state.remoteSelected.delete(p);
-      else state.remoteSelected.add(p);
+      if (session.selected.has(p)) session.selected.delete(p);
+      else session.selected.add(p);
       renderRemotePane();
     },
     onToggleSelectAll: (paths, sel) => {
-      if (sel) paths.forEach((p) => state.remoteSelected.add(p));
-      else paths.forEach((p) => state.remoteSelected.delete(p));
+      if (sel) paths.forEach((p) => session.selected.add(p));
+      else paths.forEach((p) => session.selected.delete(p));
       renderRemotePane();
     },
-    onPrimaryTransfer: (entry) => pullRemoteEntries([entry], false),
-    onDownload: (entry) => pullRemoteEntries([entry], true),
-    onRename: (entry) => renameRemoteEntry(entry),
-    onDelete: (entry) => deleteRemoteEntries([entry]),
+    onPrimaryTransfer: (entry) => pullRemoteEntries(session, [entry], false),
+    onDownload: (entry) => pullRemoteEntries(session, [entry], true),
+    onRename: (entry) => renameRemoteEntry(session, entry),
+    onDelete: (entry) => deleteRemoteEntries(session, [entry]),
   });
 
   document.getElementById('remote-footer-left').textContent = connected
-    ? `${state.remoteEntries.length} ${state.remoteEntries.length === 1 ? 'item' : 'items'}`
+    ? `${session.entries.length} ${session.entries.length === 1 ? 'item' : 'items'}`
     : 'Not connected';
   document.getElementById('remote-footer-right').textContent = connected
-    ? (transport.mode === 'broadcast' ? 'Same-device link' : (settings.devUnlocked && settings.usePublicStun ? 'Direct P2P (STUN)' : 'Direct LAN'))
+    ? (session.transport.mode === 'broadcast' ? 'Same-device link' : (settings.devUnlocked && settings.usePublicStun ? 'Direct P2P (STUN)' : 'Direct LAN'))
     : 'Offline / LAN';
 }
 
@@ -644,20 +717,28 @@ function updateConnectionUI() {
   const txt = document.getElementById('status-text');
   pill.classList.remove('connected', 'connecting');
 
-  if (transport.isOpen) {
+  const connected = peerManager.getConnectedSessions();
+  const agg = peerManager.getAggregateState();
+
+  if (connected.length > 1) {
     pill.classList.add('connected');
-    const name = protocol.remoteInfo?.deviceName || transport.remotePeerName || 'Peer';
-    const modeLabel = transport.mode === 'broadcast' ? 'Tab' : 'LAN';
+    txt.textContent = `${connected.length} peers connected`;
+  } else if (connected.length === 1) {
+    pill.classList.add('connected');
+    const s = connected[0];
+    const name = s.remoteInfo?.deviceName || s.peerName || 'Peer';
+    const modeLabel = s.transport.mode === 'broadcast' ? 'Tab' : 'LAN';
     txt.textContent = `${modeLabel} · ${name}`;
-  } else if (transport.state === 'connecting' || transport.state === 'gathering' || transport.state === 'waiting') {
+  } else if (agg === 'connecting' || agg === 'gathering' || agg === 'waiting') {
     pill.classList.add('connecting');
     txt.textContent =
-      transport.state === 'gathering' ? 'Preparing invite…' :
-      transport.state === 'waiting' ? 'Waiting for reply' :
+      agg === 'gathering' ? 'Preparing invite…' :
+      agg === 'waiting' ? 'Waiting for reply' :
       'Connecting…';
   } else {
     txt.textContent = settings.deviceName;
   }
+
   renderLocalPane();
   renderRemotePane();
 }
@@ -691,18 +772,19 @@ async function createNewLocalFolder() {
     const target = joinPath(state.localPath, sanitizeName(name));
     await src.adapter.mkdir(target);
     await refreshLocal();
-    protocol.notifyLocalChanged(target);
+    peerManager.notifyLocalChanged(target);
   } catch (err) {
     showToast(err.message || 'Could not create folder', 'error');
   }
 }
 
-async function createNewRemoteFolder() {
+async function createNewRemoteFolder(session) {
+  if (!session) return;
   const name = prompt('New folder name on peer:');
   if (!name) return;
   try {
-    await protocol.mkdirRemote(state.remotePath, sanitizeName(name));
-    await refreshRemote();
+    await session.protocol.mkdirRemote(session.path, sanitizeName(name));
+    await refreshRemote(session);
     showToast('Folder created on peer', 'ok');
   } catch (err) {
     showToast(err.message || 'Failed to create folder', 'error');
@@ -720,19 +802,20 @@ async function renameLocalEntry(entry) {
     await vault.rename(entry.path, next);
     state.localSelected.clear();
     await refreshLocal();
-    protocol.notifyLocalChanged(entry.path);
+    peerManager.notifyLocalChanged(entry.path);
   } catch (err) {
     showToast(err.message || 'Rename failed', 'error');
   }
 }
 
-async function renameRemoteEntry(entry) {
+async function renameRemoteEntry(session, entry) {
+  if (!session) return;
   const next = prompt('Rename on peer to:', entry.name);
   if (!next || next === entry.name) return;
   try {
-    await protocol.renameRemote(entry.path, next);
-    state.remoteSelected.clear();
-    await refreshRemote();
+    await session.protocol.renameRemote(entry.path, next);
+    session.selected.clear();
+    await refreshRemote(session);
   } catch (err) {
     showToast(err.message || 'Rename failed', 'error');
   }
@@ -752,23 +835,22 @@ async function deleteLocalEntries(entries) {
   }
   state.localSelected.clear();
   await refreshLocal();
-  protocol.notifyLocalChanged(state.localPath);
+  peerManager.notifyLocalChanged(state.localPath);
   showToast(`Deleted ${label}`, 'ok');
 }
 
-async function deleteRemoteEntries(entries) {
-  if (entries.length === 0) return;
+async function deleteRemoteEntries(session, entries) {
+  if (!session || entries.length === 0) return;
   const label = entries.length === 1 ? `"${entries[0].name}"` : `${entries.length} items`;
   if (!confirm(`Delete ${label} from peer?`)) return;
   for (const e of entries) {
-    try { await protocol.deleteRemote(e.path); } catch (err) { showToast(err.message, 'error'); }
+    try { await session.protocol.deleteRemote(e.path); } catch (err) { showToast(err.message, 'error'); }
   }
-  state.remoteSelected.clear();
-  await refreshRemote();
+  session.selected.clear();
+  await refreshRemote(session);
 }
 
 async function addFilesToLocal(fileItems) {
-  // fileItems: [{ file: File, relPath?: string }]
   const src = getActiveLocalSource();
   if (!src.writable) {
     state.localSource = 'vault';
@@ -795,13 +877,13 @@ async function addFilesToLocal(fileItems) {
   }
   if (added > 0) {
     await refreshLocal();
-    protocol.notifyLocalChanged(state.localPath);
+    peerManager.notifyLocalChanged(state.localPath);
     showToast(`Added ${added} ${added === 1 ? 'file' : 'files'}`, 'ok');
   }
 }
 
-async function sendLocalEntries(entries) {
-  if (!transport.isOpen) {
+async function sendLocalEntries(entries, targetSession = peerManager.getActiveSession()) {
+  if (!targetSession || !targetSession.transport.isOpen) {
     openConnect();
     return;
   }
@@ -819,11 +901,11 @@ async function sendLocalEntries(entries) {
           const baseParent = parentPath(entry.path);
           relPath = baseParent === '/' ? item.path.slice(1) : item.path.slice(baseParent.length + 1);
         }
-        protocol.sendBlobToPeer(blob, {
+        targetSession.protocol.sendBlobToPeer(blob, {
           name: item.name,
           mime: item.mime,
           lastModified: item.lastModified,
-          targetDir: state.remotePath || '/Inbox',
+          targetDir: targetSession.path || '/Inbox',
           relativePath: relPath,
         }).catch(() => {});
         queued++;
@@ -835,40 +917,87 @@ async function sendLocalEntries(entries) {
   state.localSelected.clear();
   renderLocalPane();
   if (queued > 0) {
-    showToast(`Sending ${queued} ${queued === 1 ? 'file' : 'files'}…`, 'info');
+    const pName = targetSession.remoteInfo?.deviceName || targetSession.peerName || 'peer';
+    showToast(`Sending ${queued} ${queued === 1 ? 'file' : 'files'} to ${pName}…`, 'info');
     if (queued > 1) openTransfersDrawer();
   }
 }
 
-async function sendRawFilesToPeer(fileItems) {
-  if (!transport.isOpen) {
-    showToast('Pair a device first to send files directly.', 'warn');
+async function sendLocalEntriesToAll(entries) {
+  const targets = peerManager.getConnectedSessions();
+  if (targets.length === 0) {
+    openConnect();
+    return;
+  }
+  const src = getActiveLocalSource();
+  // Read blobs once and fan out across all connected peer channels efficiently
+  const payloads = [];
+  for (const entry of entries) {
+    try {
+      const tree = await src.adapter.walkRecursive(entry.path);
+      for (const item of tree) {
+        if (item.isDir) continue;
+        const blob = await src.adapter.getFileBlob(item.path);
+        if (!blob) continue;
+        let relPath = null;
+        if (entry.isDir) {
+          const baseParent = parentPath(entry.path);
+          relPath = baseParent === '/' ? item.path.slice(1) : item.path.slice(baseParent.length + 1);
+        }
+        payloads.push({ blob, item, relPath });
+      }
+    } catch (err) {
+      showToast(`Failed reading ${entry.name}: ${err.message}`, 'error');
+    }
+  }
+  for (const s of targets) {
+    for (const { blob, item, relPath } of payloads) {
+      s.protocol.sendBlobToPeer(blob, {
+        name: item.name,
+        mime: item.mime,
+        lastModified: item.lastModified,
+        targetDir: s.path || '/Inbox',
+        relativePath: relPath,
+      }).catch(() => {});
+    }
+  }
+  state.localSelected.clear();
+  renderLocalPane();
+  if (payloads.length > 0) {
+    showToast(`Sending ${payloads.length} ${payloads.length === 1 ? 'file' : 'files'} to ${targets.length} peers…`, 'info');
+    openTransfersDrawer();
+  }
+}
+
+async function sendRawFilesToPeer(fileItems, targetSession = peerManager.getActiveSession()) {
+  if (!targetSession || !targetSession.transport.isOpen) {
+    showToast('Connect a device first to send files directly.', 'warn');
     return;
   }
   for (const { file, relPath } of fileItems) {
-    protocol.sendBlobToPeer(file, {
+    targetSession.protocol.sendBlobToPeer(file, {
       name: file.name,
       mime: file.type,
       lastModified: file.lastModified,
-      targetDir: state.remotePath || '/Inbox',
+      targetDir: targetSession.path || '/Inbox',
       relativePath: relPath || null,
     }).catch(() => {});
   }
   showToast(`Sending ${fileItems.length} ${fileItems.length === 1 ? 'file' : 'files'}…`, 'info');
 }
 
-async function pullRemoteEntries(entries, saveAsDownload = false) {
-  if (!transport.isOpen) return;
+async function pullRemoteEntries(session, entries, saveAsDownload = false) {
+  if (!session || !session.transport.isOpen) return;
   let count = 0;
   for (const entry of entries) {
     try {
       if (entry.isDir) {
-        const res = await protocol.walkRemote(entry.path);
+        const res = await session.protocol.walkRemote(entry.path);
         const baseParent = parentPath(entry.path);
         for (const item of res.entries || []) {
           if (item.isDir) continue;
           const relPath = baseParent === '/' ? item.path.slice(1) : item.path.slice(baseParent.length + 1);
-          await protocol.requestPullFile(item.path, {
+          await session.protocol.requestPullFile(item.path, {
             targetDir: state.localSource === 'vault' ? state.localPath : '/Inbox',
             relativePath: relPath,
             saveAsDownload,
@@ -876,7 +1005,7 @@ async function pullRemoteEntries(entries, saveAsDownload = false) {
           count++;
         }
       } else {
-        await protocol.requestPullFile(entry.path, {
+        await session.protocol.requestPullFile(entry.path, {
           targetDir: state.localSource === 'vault' ? state.localPath : '/Inbox',
           saveAsDownload,
         });
@@ -886,7 +1015,7 @@ async function pullRemoteEntries(entries, saveAsDownload = false) {
       showToast(`Failed to pull ${entry.name}: ${err.message}`, 'error');
     }
   }
-  state.remoteSelected.clear();
+  session.selected.clear();
   renderRemotePane();
   if (count > 0) showToast(`Pulling ${count} ${count === 1 ? 'file' : 'files'}…`, 'info');
 }
@@ -967,7 +1096,7 @@ async function shareLocalEntries(entries) {
 /* Modals & Drawers */
 function openConnect(prefillOffer = '') {
   openConnectModal({
-    transport,
+    peerManager,
     prefillOffer,
     getSettings: () => settings,
     onExportVaultZip: exportEntireVaultZip,
@@ -981,7 +1110,7 @@ function openTransfersDrawer() {
   const body = el('div', { class: 'modal-body' });
   state.transfersBodyEl = body;
   state.transfersDrawerOpen = true;
-  renderTransfersList(body, protocol.getTransfersList(), transferHandlers);
+  renderTransfersList(body, peerManager.getAllTransfers(), transferHandlers);
 
   drawerBackdropEl = el('div', {
     class: 'drawer-backdrop',
@@ -993,7 +1122,7 @@ function openTransfersDrawer() {
         el('div', { class: 'row-inline' },
           el('button', {
             class: 'btn btn-ghost btn-sm',
-            onClick: () => protocol.clearCompletedTransfers(),
+            onClick: () => peerManager.clearCompletedTransfers(),
           }, 'Clear finished'),
           el('button', { class: 'btn-icon', 'aria-label': 'Close transfers', onClick: closeTransfersDrawer }, icon('x', 18))
         )
@@ -1019,7 +1148,7 @@ function openSettingsModal() {
 
   const nameInput = el('input', { type: 'text', class: 'input', value: settings.deviceName, maxlength: 48 });
   const themeSeg = el('div', { class: 'segmented' });
-  ['system', 'light', 'dark'].forEach((t) => {
+  ['dark', 'light', 'system'].forEach((t) => {
     themeSeg.appendChild(el('button', {
       class: settings.theme === t ? 'active' : '',
       onClick: (ev) => {
@@ -1044,12 +1173,26 @@ function openSettingsModal() {
         onChange: (ev) => {
           settings.perms[key] = ev.target.checked;
           saveSettings();
-          protocol.broadcastPermsUpdate();
+          peerManager.broadcastPermsUpdate();
         },
       }),
       el('span', { class: 'switch-track' })
     )
   );
+
+  const updateStatusEl = el('span', { class: 'hint' }, '');
+  const runManualUpdateCheck = async () => {
+    updateStatusEl.textContent = 'Checking GitHub Releases…';
+    const res = await checkForAppUpdate(APP_VERSION);
+    if (res.available) {
+      updateStatusEl.textContent = `Fero v${res.version} is available!`;
+      showReleaseUpdateBanner(res);
+    } else if (res.offline) {
+      updateStatusEl.textContent = 'Offline — could not check right now.';
+    } else {
+      updateStatusEl.textContent = `You're up to date (v${APP_VERSION}).`;
+    }
+  };
 
   // Subtle 7-tap unlock on version label inside About (keeps Developer Mode out of sight)
   let devTapCount = 0;
@@ -1086,7 +1229,7 @@ function openSettingsModal() {
             settings.deviceName = next;
             settings.deviceNameCustomized = false;
             saveSettings();
-            transport.notifyNameChanged(next);
+            peerManager.notifyNameChanged(next);
             updateConnectionUI();
             showToast(`Renamed to ${next}`, 'ok');
           },
@@ -1099,7 +1242,7 @@ function openSettingsModal() {
             settings.deviceName = v;
             settings.deviceNameCustomized = true;
             saveSettings();
-            transport.notifyNameChanged(v);
+            peerManager.notifyNameChanged(v);
             updateConnectionUI();
             showToast('Device name updated', 'ok');
           },
@@ -1113,6 +1256,35 @@ function openSettingsModal() {
       makePermSwitch('Allow browsing my shelf', 'Peers can list folders and preview files.', 'browse'),
       makePermSwitch('Allow uploading files', 'Peers can send files and create folders.', 'upload'),
       makePermSwitch('Allow deleting & renaming', 'Off by default for safety.', 'delete')
+    ),
+    el('div', { class: 'divider' }),
+    el('div', { class: 'field' },
+      el('label', null, 'App Updates'),
+      el('div', { class: 'switch-row' },
+        el('div', { class: 'switch-info' },
+          el('span', { class: 'switch-title' }, 'Auto-check for updates'),
+          el('span', { class: 'switch-desc' }, 'Read-only version check on GitHub Releases when online.')
+        ),
+        el('label', { class: 'switch' },
+          el('input', {
+            type: 'checkbox',
+            checked: Boolean(settings.autoCheckUpdates),
+            onChange: (ev) => {
+              settings.autoCheckUpdates = ev.target.checked;
+              saveSettings();
+            },
+          }),
+          el('span', { class: 'switch-track' })
+        )
+      ),
+      el('div', { class: 'row-between', style: { paddingTop: '4px' } },
+        updateStatusEl,
+        el('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          onClick: runManualUpdateCheck,
+        }, icon('refresh', 12), 'Check now')
+      )
     ),
     settings.devUnlocked ? el('div', { class: 'divider' }) : null,
     settings.devUnlocked ? el('div', { class: 'switch-row' },
@@ -1300,7 +1472,27 @@ function syncMobilePaneSwitch() {
   document.getElementById('mob-tab-remote').setAttribute('aria-selected', String(state.mobilePane === 'remote'));
 }
 
-/* Service Worker & Install Handling */
+/* Service Worker, Install & Native Release Update Handling */
+function showSwUpdateBanner(worker) {
+  state.waitingSwWorker = worker;
+  state.updateBannerMode = 'sw';
+  const txt = document.getElementById('update-banner-text');
+  const btn = document.getElementById('btn-sw-reload');
+  if (txt) txt.textContent = 'A new version of Fero is ready.';
+  if (btn) btn.textContent = 'Reload';
+  document.getElementById('update-banner')?.classList.remove('hidden');
+}
+
+function showReleaseUpdateBanner(rel) {
+  state.availableRelease = rel;
+  state.updateBannerMode = 'release';
+  const txt = document.getElementById('update-banner-text');
+  const btn = document.getElementById('btn-sw-reload');
+  if (txt) txt.textContent = `Fero v${rel.version} is available on GitHub Releases.`;
+  if (btn) btn.textContent = rel.source === 'tauri' ? 'Update & Restart' : (rel.source === 'android' ? 'Download APK' : 'View Release');
+  document.getElementById('update-banner')?.classList.remove('hidden');
+}
+
 function setupPwa() {
   const offlineChip = document.getElementById('offline-chip');
   const updateOffline = () => offlineChip.classList.toggle('hidden', navigator.onLine);
@@ -1328,17 +1520,17 @@ function setupPwa() {
     }
   });
 
-  if ('serviceWorker' in navigator && window.isSecureContext) {
+  if ('serviceWorker' in navigator && window.isSecureContext && !isNativeRuntime()) {
     navigator.serviceWorker.register('./sw.js', { scope: './' })
       .then((reg) => {
         logger.info('sw', 'Service worker registered', { scope: reg.scope });
-        if (reg.waiting) showUpdateBanner(reg.waiting);
+        if (reg.waiting) showSwUpdateBanner(reg.waiting);
         reg.addEventListener('updatefound', () => {
           const nw = reg.installing;
           if (!nw) return;
           nw.addEventListener('statechange', () => {
             if (nw.state === 'installed' && navigator.serviceWorker.controller) {
-              showUpdateBanner(nw);
+              showSwUpdateBanner(nw);
             }
           });
         });
@@ -1353,17 +1545,26 @@ function setupPwa() {
     });
   }
 
-  document.getElementById('btn-sw-reload').addEventListener('click', () => {
-    state.waitingSwWorker?.postMessage({ type: 'SKIP_WAITING' });
+  document.getElementById('btn-sw-reload').addEventListener('click', async () => {
+    if (state.updateBannerMode === 'sw') {
+      state.waitingSwWorker?.postMessage({ type: 'SKIP_WAITING' });
+    } else if (state.updateBannerMode === 'release' && state.availableRelease) {
+      if (state.availableRelease.source === 'tauri' && isTauriDesktop()) {
+        try {
+          showToast('Downloading update…', 'info');
+          await installTauriUpdate();
+        } catch (err) {
+          showToast(err.message || 'Could not install update automatically.', 'warn');
+          window.open(state.availableRelease.url || RELEASE_LATEST_PAGE, '_blank', 'noopener');
+        }
+      } else {
+        window.open(state.availableRelease.url || RELEASE_LATEST_PAGE, '_blank', 'noopener');
+      }
+    }
   });
   document.getElementById('btn-sw-dismiss').addEventListener('click', () => {
     document.getElementById('update-banner').classList.add('hidden');
   });
-}
-
-function showUpdateBanner(worker) {
-  state.waitingSwWorker = worker;
-  document.getElementById('update-banner').classList.remove('hidden');
 }
 
 /* Bind UI Event Listeners */
@@ -1422,18 +1623,28 @@ function bindEvents() {
     renderLocalPane();
   });
 
-  document.getElementById('remote-search').addEventListener('input', (e) => { state.remoteSearch = e.target.value; renderRemotePane(); });
-  document.getElementById('remote-sort').addEventListener('change', (e) => { state.remoteSort = e.target.value; renderRemotePane(); });
+  document.getElementById('remote-search').addEventListener('input', (e) => {
+    const s = peerManager.getActiveSession();
+    if (!s) return;
+    s.search = e.target.value;
+    renderRemotePane();
+  });
+  document.getElementById('remote-sort').addEventListener('change', (e) => {
+    const s = peerManager.getActiveSession();
+    if (!s) return;
+    s.sort = e.target.value;
+    renderRemotePane();
+  });
   document.getElementById('remote-view-list').addEventListener('click', () => {
-    state.remoteView = 'list';
-    document.getElementById('remote-view-list').classList.add('active');
-    document.getElementById('remote-view-grid').classList.remove('active');
+    const s = peerManager.getActiveSession();
+    if (!s) return;
+    s.view = 'list';
     renderRemotePane();
   });
   document.getElementById('remote-view-grid').addEventListener('click', () => {
-    state.remoteView = 'grid';
-    document.getElementById('remote-view-grid').classList.add('active');
-    document.getElementById('remote-view-list').classList.remove('active');
+    const s = peerManager.getActiveSession();
+    if (!s) return;
+    s.view = 'grid';
     renderRemotePane();
   });
 
@@ -1464,13 +1675,18 @@ function bindEvents() {
   );
   wirePaneDrop(
     document.getElementById('pane-remote'),
-    (files) => sendRawFilesToPeer(files),
-    (localEntry) => sendLocalEntries([localEntry])
+    (files) => sendRawFilesToPeer(files, peerManager.getActiveSession()),
+    (localEntry) => sendLocalEntries([localEntry], peerManager.getActiveSession())
   );
 
-  // Transport state updates
-  transport.on('state', () => updateConnectionUI());
-  transport.on('close', () => updateConnectionUI());
+  // Multi-peer events
+  peerManager.on('state', () => updateConnectionUI());
+  peerManager.on('peers', () => updateConnectionUI());
+  peerManager.on('close', () => updateConnectionUI());
+  peerManager.on('active-peer', (session) => {
+    if (session && !session.entries.length && !session.loading) refreshRemote(session);
+    renderRemotePane();
+  });
 
   // Keyboard shortcuts (Dev Mode toggle active only once unlocked in Settings -> About)
   window.addEventListener('keydown', (ev) => {
@@ -1482,8 +1698,7 @@ function bindEvents() {
     }
   });
 
-  // Clean up BroadcastChannel on unload
-  window.addEventListener('beforeunload', () => transport.stopDiscovery());
+  window.addEventListener('beforeunload', () => peerManager.stopDiscovery());
 }
 
 /* Bootstrap */
@@ -1508,7 +1723,7 @@ async function start() {
     showToast(`Saved ${shared.length} shared ${shared.length === 1 ? 'item' : 'items'} to Inbox`, 'ok');
   }
 
-  transport.startDiscovery();
+  peerManager.startDiscovery();
   if (settings.devUnlocked && settings.devMode) toggleDevMode(true);
   updateConnectionUI();
   await refreshLocal();
@@ -1527,10 +1742,20 @@ async function start() {
     toggleDevMode(true);
   }
 
+  // Optional silent release check (defaults ON in native app, OFF in pure PWA)
+  if (settings.autoCheckUpdates) {
+    setTimeout(async () => {
+      const rel = await checkForAppUpdate(APP_VERSION);
+      if (rel.available) showReleaseUpdateBanner(rel);
+    }, 2500);
+  }
+
   logger.info('app', 'Fero initialized', {
+    version: APP_VERSION,
     deviceName: settings.deviceName,
     offlineLanOnly: !settings.devUnlocked || !settings.usePublicStun,
     secureContext: window.isSecureContext,
+    native: isNativeRuntime(),
   });
 }
 

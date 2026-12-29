@@ -1,12 +1,13 @@
-/* Fero Simplified Connect Modal — Unique Identity, Auto-Tab Link, Ultra-Compact QR Invite/Reply */
+/* Fero Simplified Connect Modal — Multi-Peer Hub, Auto-Discovery & Compact QR Invite/Reply */
 import { el, clearEl, copyText, downloadBlob, formatBytes } from '../utils.js';
 import { createQrSvgElement } from '../qr.js';
 import { buildJoinUrl, decodeSignal } from '../codec.js';
 import { deviceColor, deviceInitials } from '../names.js';
+import { isNativeRuntime } from '../updater.js';
 import { icon } from './icons.js';
 
 export function openConnectModal({
-  transport,
+  peerManager,
   prefillOffer = '',
   getSettings,
   onExportVaultZip,
@@ -14,6 +15,8 @@ export function openConnectModal({
 }) {
   // views: 'home' | 'invite' | 'join' | 'reply'
   let view = prefillOffer ? 'reply' : 'home';
+  let inviteSession = null;
+  let joinSession = null;
   let offerSignal = null;
   let answerSignal = null;
   let replyPeerName = '';
@@ -33,6 +36,7 @@ export function openConnectModal({
     unsubDisc();
     unsubLan();
     unsubState();
+    unsubPeers();
     backdrop.remove();
     document.removeEventListener('keydown', onKey);
   };
@@ -43,16 +47,30 @@ export function openConnectModal({
 
   const settings = getSettings();
   const internetEnabled = Boolean(settings.devUnlocked && settings.usePublicStun);
-  const lanActive = Boolean(transport.lanHub?.active);
+  const isNative = isNativeRuntime();
 
-  const identityBadge = el('span', {
-    class: `badge ${internetEnabled ? 'warn' : (lanActive ? 'accent' : 'ok')}`,
-    title: internetEnabled
-      ? 'Cross-network STUN enabled in Developer Mode'
-      : lanActive
-        ? 'Local Wi-Fi auto-discovery active (auto-closes when tab closes)'
-        : 'Offline / local Wi-Fi only — zero external servers',
-  }, internetEnabled ? 'Internet STUN' : (lanActive ? 'LAN Hub · On' : 'Offline / LAN'));
+  const updateBadge = (lanActive) => {
+    if (internetEnabled) {
+      identityBadge.className = 'badge warn';
+      identityBadge.textContent = 'Internet STUN';
+      identityBadge.title = 'Cross-network STUN enabled in Developer Mode';
+    } else if (isNative) {
+      identityBadge.className = 'badge ok';
+      identityBadge.textContent = lanActive ? 'Native · LAN On' : 'Native · mDNS';
+      identityBadge.title = 'Embedded local Wi-Fi hub & mDNS auto-discovery active';
+    } else if (lanActive) {
+      identityBadge.className = 'badge ok';
+      identityBadge.textContent = 'LAN Hub · On';
+      identityBadge.title = 'Local Wi-Fi auto-discovery active (closes when tab closes)';
+    } else {
+      identityBadge.className = 'badge';
+      identityBadge.textContent = 'Offline / LAN';
+      identityBadge.title = 'Offline / local Wi-Fi only — zero external servers';
+    }
+  };
+
+  const identityBadge = el('span', { class: 'badge' });
+  updateBadge(Boolean(peerManager.lanHub?.active));
 
   const identityRow = el('div', { class: 'identity-strip' },
     el('div', {
@@ -148,15 +166,16 @@ export function openConnectModal({
     setTimeout(() => inp.remove(), 30000);
   }
 
-  /* Smart auto-handler: accepts Invite or Reply tokens seamlessly */
   async function handleSmartPaste(rawText) {
     const val = String(rawText || '').trim();
     if (!val) return;
     try {
       const decoded = await decodeSignal(val);
       if (decoded.t === 'answer') {
+        const pending = peerManager.pendingInviteSession;
+        if (!pending) throw new Error('Create an Invite first before applying a Reply code.');
         setStatus('Connecting…', 'info');
-        await transport.applyAnswer(val);
+        await pending.transport.applyAnswer(val);
       } else {
         await acceptInviteAndShowReply(val);
       }
@@ -174,27 +193,39 @@ export function openConnectModal({
     renderQrInto(qrBox, '', 'Generating reply QR…');
     contentEl.appendChild(el('div', { class: 'qr-center-stack' }, qrBox));
 
+    if (joinSession && !joinSession.transport.isOpen) {
+      peerManager.discardSessionIfUnconnected(joinSession);
+    }
+    joinSession = peerManager.createJoinSession();
     try {
-      answerSignal = await transport.acceptOfferAndCreateAnswer(inviteToken);
+      answerSignal = await joinSession.transport.acceptOfferAndCreateAnswer(inviteToken);
       replyPeerName = answerSignal.peerName || 'the other device';
       setStatus(`Almost done! Show or send this reply back to ${replyPeerName}.`, 'ok');
       renderReplyView();
     } catch (err) {
+      peerManager.discardSessionIfUnconnected(joinSession);
+      joinSession = null;
       setStatus(err.message || 'That invite link is invalid or expired.', 'warn');
       view = 'join';
       renderJoinView();
     }
   }
 
-  async function startInviteFlow() {
+  async function startInviteFlow(forceNew = false) {
     stopCamera();
     view = 'invite';
     setStatus('', 'info');
+    if (forceNew) offerSignal = null;
+    inviteSession = peerManager.getOrCreateInviteSession(forceNew);
+    if (inviteSession.transport.lastLocalSignal?.type === 'offer' && !forceNew) {
+      offerSignal = inviteSession.transport.lastLocalSignal;
+      renderInviteView();
+      return;
+    }
     renderInviteView();
-    if (offerSignal) return;
     try {
       setStatus('Creating a private local invite…', 'info');
-      offerSignal = await transport.createOfferInvite();
+      offerSignal = await inviteSession.transport.createOfferInvite();
       setStatus('Ready! Scan this on the other device, then paste or scan its reply below.', 'ok');
       if (view === 'invite') renderInviteView();
     } catch (err) {
@@ -202,34 +233,95 @@ export function openConnectModal({
     }
   }
 
+  function renderDisconnectFooter() {
+    const existing = backdrop.querySelector('.modal-footer-disconnect');
+    if (existing) existing.remove();
+    const count = peerManager.connectedCount;
+    if (count > 0) {
+      footerEl.insertBefore(
+        el('button', {
+          class: 'btn btn-danger-soft btn-sm modal-footer-disconnect',
+          style: { marginRight: 'auto' },
+          onClick: () => { peerManager.disconnectAll(); close(); },
+        }, icon('unlink', 14), count > 1 ? `Disconnect all (${count})` : 'Disconnect'),
+        footerEl.firstChild
+      );
+    }
+  }
+
   function renderHomeView() {
     clearEl(contentEl);
-    const peers = transport.getDiscoveredPeers();
-    const isLan = Boolean(transport.lanHub?.active);
+    renderDisconnectFooter();
+    const connected = peerManager.getConnectedSessions();
+    const peers = peerManager.getDiscoveredPeers();
+    const isLan = Boolean(peerManager.lanHub?.active);
 
-    // LAN Hub Wi-Fi URL Card (only shown when running via lan-hub.py)
-    if (isLan && transport.lanHub.lanUrl) {
-      const lanUrl = transport.lanHub.lanUrl;
+    // Connected devices summary (supports multiple simultaneous connections)
+    if (connected.length > 0) {
+      const connList = el('div', { class: 'peer-list' });
+      for (const s of connected) {
+        const name = s.remoteInfo?.deviceName || s.peerName || 'Peer';
+        const modeTxt = s.transport.mode === 'broadcast' ? 'Same-device tab' : (internetEnabled ? 'Direct P2P (STUN)' : 'Direct LAN');
+        connList.appendChild(
+          el('div', { class: 'peer-item' },
+            el('div', { class: 'row-inline', style: { minWidth: 0, flexWrap: 'nowrap' } },
+              el('div', {
+                class: 'device-avatar sm',
+                style: { background: deviceColor(s.peerId || s.key) },
+              }, deviceInitials(name)),
+              el('div', { class: 'peer-item-info' },
+                el('span', { class: 'peer-item-name' }, name),
+                el('span', { class: 'peer-item-meta' }, modeTxt)
+              )
+            ),
+            el('div', { class: 'row-inline', style: { gap: '4px', flexWrap: 'nowrap' } },
+              el('button', {
+                class: 'btn btn-secondary btn-sm',
+                onClick: () => { peerManager.setActivePeer(s.key); close(); },
+              }, 'Browse'),
+              el('button', {
+                class: 'btn-icon danger',
+                title: `Disconnect ${name}`,
+                'aria-label': `Disconnect ${name}`,
+                onClick: () => { peerManager.disconnectPeer(s.key); renderHomeView(); },
+              }, icon('unlink', 14))
+            )
+          )
+        );
+      }
+      contentEl.appendChild(
+        el('div', { class: 'connect-section' },
+          el('div', { class: 'row-between' },
+            el('span', { class: 'section-label' }, `Connected devices (${connected.length})`),
+            el('span', { class: 'hint' }, 'You can add more below')
+          ),
+          connList
+        )
+      );
+    }
+
+    // LAN Hub Wi-Fi URL Card (shown when running via lan-hub.py or Tauri native embedded server)
+    if (isLan && peerManager.lanHub.lanUrl) {
+      const lanUrl = peerManager.lanHub.lanUrl;
       contentEl.appendChild(
         el('div', { class: 'step-card', style: { gap: '8px' } },
           el('div', { class: 'row-between' },
             el('span', { class: 'section-label' }, 'Open on other Wi-Fi devices'),
-            el('button', {
+            !isNative ? el('button', {
               type: 'button',
               class: 'btn btn-danger-soft btn-sm',
               title: 'Close lan-hub.py and release port immediately',
               onClick: async () => {
                 try {
-                  await transport.lanHub.stopHub();
-                  identityBadge.className = 'badge ok';
-                  identityBadge.textContent = 'Offline / LAN';
+                  await peerManager.lanHub.stopHub();
+                  updateBadge(false);
                   setStatus('LAN Hub stopped and port released.', 'info');
                   renderHomeView();
                 } catch (err) {
                   setStatus(err.message || 'Could not stop LAN Hub.', 'warn');
                 }
               },
-            }, 'Stop Hub')
+            }, 'Stop Hub') : null
           ),
           el('div', { class: 'row-inline', style: { justifyContent: 'space-between', flexWrap: 'nowrap' } },
             el('code', { class: 'mono', style: { fontSize: 'var(--text-sm)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, lanUrl),
@@ -242,15 +334,20 @@ export function openConnectModal({
               },
             }, icon('copy', 12), 'Copy URL')
           ),
-          el('span', { class: 'hint' }, 'No camera or code needed — any device opening that URL appears below automatically. Hub closes when tabs close.')
+          el('span', { class: 'hint' },
+            isNative
+              ? 'Any phone or computer on this Wi-Fi can open that URL — no app install, camera, or pairing code needed.'
+              : 'No camera or code needed — any device opening that URL appears below automatically. Hub closes when tabs close.'
+          )
         )
       );
     }
 
-    // Nearby devices (Wi-Fi LAN Hub + same-device BroadcastChannel tabs)
+    // Nearby devices (mDNS + LAN Hub + same-device BroadcastChannel tabs)
+    const nearbyPeers = peers.filter((p) => !peerManager.isPeerConnected(p.id));
     const nearbySection = el('div', { class: 'connect-section' },
       el('div', { class: 'row-between' },
-        el('span', { class: 'section-label' }, isLan ? 'Nearby devices (Wi-Fi & tabs)' : 'Open on this device'),
+        el('span', { class: 'section-label' }, isLan || isNative ? 'Nearby devices (Wi-Fi & tabs)' : 'Open on this device'),
         peers.length === 0 ? el('button', {
           class: 'btn btn-ghost btn-sm',
           onClick: () => window.open(window.location.href.split('#')[0], '_blank', 'noopener'),
@@ -258,10 +355,13 @@ export function openConnectModal({
       )
     );
 
-    if (peers.length > 0) {
+    if (nearbyPeers.length > 0) {
       const list = el('div', { class: 'peer-list' });
-      for (const p of peers) {
-        const isCurrent = transport.isOpen && transport.remotePeerId === p.id;
+      for (const p of nearbyPeers) {
+        const sub =
+          p.via === 'mdns' ? `Native Fero · ${p.host || 'Wi-Fi'}` :
+          p.via === 'lan' ? 'Same Wi-Fi · 1-tap connect' :
+          'Same device tab';
         list.appendChild(
           el('div', { class: 'peer-item' },
             el('div', { class: 'row-inline', style: { minWidth: 0, flexWrap: 'nowrap' } },
@@ -271,26 +371,29 @@ export function openConnectModal({
               }, deviceInitials(p.name)),
               el('div', { class: 'peer-item-info' },
                 el('span', { class: 'peer-item-name' }, p.name),
-                el('span', { class: 'peer-item-meta' }, p.via === 'lan' ? 'Same Wi-Fi · 1-tap connect' : 'Same device tab')
+                el('span', { class: 'peer-item-meta' }, sub)
               )
             ),
-            isCurrent
-              ? el('span', { class: 'badge ok' }, 'Connected')
-              : el('button', {
-                  class: 'btn btn-primary btn-sm',
-                  onClick: async () => {
-                    try {
-                      setStatus(`Connecting to ${p.name}…`, 'info');
-                      if (p.via === 'lan') {
-                        await transport.connectLanPeer(p.id, p.name);
-                      } else {
-                        transport.connectBroadcastPeer(p.id, p.name);
-                      }
-                    } catch (err) {
-                      setStatus(err.message || 'Could not connect.', 'warn');
-                    }
-                  },
-                }, 'Connect')
+            el('button', {
+              class: 'btn btn-primary btn-sm',
+              onClick: async () => {
+                try {
+                  if (p.via === 'mdns' && p.url) {
+                    window.open(p.url, '_blank', 'noopener');
+                    setStatus(`Opening ${p.name} on your local network…`, 'info');
+                    return;
+                  }
+                  setStatus(`Connecting to ${p.name}…`, 'info');
+                  if (p.via === 'lan') {
+                    await peerManager.connectLanPeer(p.id, p.name);
+                  } else {
+                    peerManager.connectBroadcastPeer(p.id, p.name);
+                  }
+                } catch (err) {
+                  setStatus(err.message || 'Could not connect.', 'warn');
+                }
+              },
+            }, p.via === 'mdns' ? 'Open' : 'Connect')
           )
         );
       }
@@ -298,22 +401,24 @@ export function openConnectModal({
     } else {
       nearbySection.appendChild(
         el('p', { class: 'hint', style: { margin: 0 } },
-          isLan
-            ? 'Waiting for another device to open the Wi-Fi URL above…'
-            : 'Other Fero tabs on this device show up here automatically.'
+          connected.length > 0 && peers.length > 0
+            ? 'All discovered devices are already connected.'
+            : isLan
+              ? 'Waiting for another device to open the Wi-Fi URL above…'
+              : 'Other Fero tabs on this device show up here automatically.'
         )
       );
     }
     contentEl.appendChild(nearbySection);
 
-    // Primary 2-button cross-device flow (always available as fallback / serverless mode)
+    // Primary 2-button cross-device flow (always available to add more peers simultaneously)
     const pairSection = el('div', { class: 'connect-section' },
-      el('span', { class: 'section-label' }, isLan ? 'Or pair manually' : 'Connect another phone or computer'),
+      el('span', { class: 'section-label' }, connected.length > 0 ? 'Add another device' : (isLan ? 'Or pair manually' : 'Connect another phone or computer')),
       el('div', { class: 'connect-choice-grid' },
         el('button', {
           type: 'button',
-          class: isLan ? 'connect-choice' : 'connect-choice primary',
-          onClick: () => startInviteFlow(),
+          class: isLan || connected.length > 0 ? 'connect-choice' : 'connect-choice primary',
+          onClick: () => startInviteFlow(false),
         },
           el('div', { class: 'choice-icon' }, icon('qr', 22)),
           el('strong', null, 'Invite a device'),
@@ -329,9 +434,9 @@ export function openConnectModal({
           el('span', null, 'Scan QR or paste a link')
         )
       ),
-      !isLan ? el('div', { class: 'callout', style: { flexDirection: 'column', gap: '6px', alignItems: 'stretch' } },
+      !isLan && !isNative ? el('div', { class: 'callout', style: { flexDirection: 'column', gap: '6px', alignItems: 'stretch' } },
         el('div', { style: { fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' } },
-          'Browsers cannot run local scripts directly, or auto-scan Wi-Fi without one. For 1-tap Wi-Fi discovery (no camera or codes), download the Fero folder and run the double-click launcher or:'
+          'Browsers cannot run local scripts or auto-scan Wi-Fi on their own. For 1-tap Wi-Fi discovery (no camera or codes), grab the Fero folder and run the launcher or:'
         ),
         el('div', { class: 'row-inline', style: { justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' } },
           el('code', { class: 'mono', style: { fontSize: 'var(--text-xs)' } }, 'python3 lan-hub.py'),
@@ -392,8 +497,10 @@ export function openConnectModal({
       const clean = String(val || '').trim();
       if (!clean) return;
       try {
+        const pending = peerManager.pendingInviteSession;
+        if (!pending) throw new Error('Invite session expired. Generate a new invite.');
         setStatus('Connecting…', 'info');
-        await transport.applyAnswer(clean);
+        await pending.transport.applyAnswer(clean);
       } catch (err) {
         setStatus(err.message || 'Could not read that reply.', 'warn');
       }
@@ -409,7 +516,14 @@ export function openConnectModal({
           class: 'btn btn-ghost btn-sm',
           onClick: () => { stopCamera(); view = 'home'; setStatus('', 'info'); renderHomeView(); },
         }, icon('pull', 13), 'Back'),
-        el('span', { class: 'badge accent' }, 'Step 1 of 2 · Show invite')
+        el('div', { class: 'row-inline', style: { gap: '6px' } },
+          el('span', { class: 'badge' }, 'Step 1 of 2 · Show invite'),
+          el('button', {
+            class: 'btn btn-ghost btn-sm',
+            title: 'Generate a fresh invite',
+            onClick: () => startInviteFlow(true),
+          }, icon('refresh', 12))
+        )
       )
     );
 
@@ -502,7 +616,7 @@ export function openConnectModal({
           class: 'btn btn-ghost btn-sm',
           onClick: () => { stopCamera(); view = 'home'; setStatus('', 'info'); renderHomeView(); },
         }, icon('pull', 13), 'Back'),
-        el('span', { class: 'badge accent' }, 'Join a device')
+        el('span', { class: 'badge' }, 'Join a device')
       )
     );
 
@@ -583,20 +697,21 @@ export function openConnectModal({
     );
   }
 
-  const unsubDisc = transport.on('discovery', () => {
+  const unsubDisc = peerManager.on('discovery', () => {
     if (view === 'home') renderHomeView();
   });
 
-  const unsubLan = transport.on('lan-status', (st) => {
-    const active = Boolean(st?.active);
-    if (!internetEnabled) {
-      identityBadge.className = `badge ${active ? 'accent' : 'ok'}`;
-      identityBadge.textContent = active ? 'LAN Hub · On' : 'Offline / LAN';
-    }
+  const unsubLan = peerManager.on('lan-status', (st) => {
+    updateBadge(Boolean(st?.active));
     if (view === 'home') renderHomeView();
   });
 
-  const unsubState = transport.on('state', (ev) => {
+  const unsubPeers = peerManager.on('peers', () => {
+    renderDisconnectFooter();
+    if (view === 'home') renderHomeView();
+  });
+
+  const unsubState = peerManager.on('state', (ev) => {
     if (ev.state === 'connected') {
       setStatus(`Connected to ${ev.peerName || 'peer'}!`, 'ok');
       setTimeout(() => { if (document.body.contains(backdrop)) close(); }, 650);
@@ -605,11 +720,15 @@ export function openConnectModal({
     }
   });
 
+  const footerEl = el('div', { class: 'modal-footer' },
+    el('button', { class: 'btn btn-ghost btn-sm', onClick: close }, 'Close')
+  );
+
   const backdrop = el('div', {
     class: 'modal-backdrop',
     onClick: (ev) => { if (ev.target === backdrop) close(); },
   },
-    el('div', { class: 'modal-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Connect a device' },
+    el('div', { class: 'modal-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Connect devices' },
       el('div', { class: 'modal-header' },
         el('h2', { class: 'modal-title' }, 'Connect'),
         el('button', { class: 'btn-icon', 'aria-label': 'Close connect dialog', onClick: close }, icon('x', 18))
@@ -619,14 +738,7 @@ export function openConnectModal({
         statusLine,
         contentEl
       ),
-      el('div', { class: 'modal-footer' },
-        transport.isOpen ? el('button', {
-          class: 'btn btn-danger-soft btn-sm',
-          style: { marginRight: 'auto' },
-          onClick: () => { transport.disconnect(true); close(); },
-        }, icon('unlink', 14), 'Disconnect') : null,
-        el('button', { class: 'btn btn-ghost btn-sm', onClick: close }, 'Close')
-      )
+      footerEl
     )
   );
 

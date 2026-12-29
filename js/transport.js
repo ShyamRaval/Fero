@@ -7,8 +7,9 @@ import { logger } from './logger.js';
 const DISCOVERY_CHANNEL = 'fero-discovery-v1';
 
 export class PeerTransport {
-  constructor(getConfig) {
+  constructor(getConfig, opts = {}) {
     this.getConfig = getConfig; // () => ({ deviceId, deviceName, iceServers, compressSignal, highWaterMark })
+    this.skipDiscovery = Boolean(opts.skipDiscovery);
     this.listeners = new Map();
 
     // Presence discovery (same-device tabs + optional offline LAN Hub)
@@ -85,6 +86,7 @@ export class PeerTransport {
 
   /* Same-Device Tab Discovery (BroadcastChannel) + Optional Offline LAN Hub */
   startDiscovery() {
+    if (this.skipDiscovery) return;
     if (typeof BroadcastChannel !== 'undefined' && !this.discoveryBc) {
       try {
         this.discoveryBc = new BroadcastChannel(DISCOVERY_CHANNEL);
@@ -249,7 +251,7 @@ export class PeerTransport {
     this.disconnect(false);
     const cfg = this.getConfig();
     const sessionId = uid('bc');
-    this._openBroadcastLink(sessionId, targetPeerId, targetPeerName, false);
+    this.openOutgoingBroadcastLink(sessionId, targetPeerId, targetPeerName);
     this.discoveryBc.postMessage({
       type: 'CONNECT_REQ',
       targetId: targetPeerId,
@@ -258,6 +260,23 @@ export class PeerTransport {
       sessionId,
     });
     logger.info('bc', `Sent tab link request to "${targetPeerName}"`, { sessionId });
+  }
+
+  openIncomingBroadcastLink(sessionId, peerId, peerName) {
+    this._openBroadcastLink(sessionId, peerId, peerName, true);
+  }
+
+  openOutgoingBroadcastLink(sessionId, peerId, peerName) {
+    this._openBroadcastLink(sessionId, peerId, peerName, false);
+  }
+
+  completeOutgoingBroadcastLink(peerId, peerName) {
+    if (this.mode !== 'broadcast') return;
+    this.remotePeerId = peerId;
+    this.remotePeerName = peerName || this.remotePeerName || 'Another Tab';
+    this.stats.connState = 'connected';
+    this._setState('connected');
+    this.emit('open', { mode: 'broadcast', peerId: this.remotePeerId, peerName: this.remotePeerName });
   }
 
   _openBroadcastLink(sessionId, peerId, peerName, markOpen = true) {

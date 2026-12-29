@@ -1,6 +1,7 @@
 /* Fero Service Worker — Offline-First App Shell + Share Target */
-const SW_VERSION = '1.2.1';
-const CACHE_NAME = `fero-shell-v${SW_VERSION}`;
+const SW_VERSION = '1.3.0';
+const SW_REV = 2;
+const CACHE_NAME = `fero-shell-v${SW_VERSION}-r${SW_REV}`;
 
 const APP_SHELL = [
   './',
@@ -18,6 +19,7 @@ const APP_SHELL = [
   './js/utils.js',
   './js/names.js',
   './js/lan-radar.js',
+  './js/updater.js',
   './js/logger.js',
   './js/storage.js',
   './js/zip.js',
@@ -25,6 +27,7 @@ const APP_SHELL = [
   './js/codec.js',
   './js/transport.js',
   './js/protocol.js',
+  './js/peers.js',
   './js/ui/icons.js',
   './js/ui/explorer.js',
   './js/ui/preview.js',
@@ -174,7 +177,7 @@ self.addEventListener('fetch', (event) => {
     (async () => {
       const cache = await caches.open(CACHE_NAME);
       const cached = await cache.match(request, { ignoreSearch: true });
-      const networkPromise = fetch(request)
+      const networkPromise = fetch(request, { cache: 'no-cache' })
         .then((res) => {
           if (res && res.ok && res.type === 'basic') {
             cache.put(request, res.clone());

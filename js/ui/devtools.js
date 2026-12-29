@@ -6,10 +6,9 @@ import { logger } from '../logger.js';
 import { icon } from './icons.js';
 
 export class DevToolsPanel {
-  constructor(mountEl, { transport, protocol, vault, getSettings, updateTuning, onClose, onLock, onVaultChanged, onToast }) {
+  constructor(mountEl, { peerManager, vault, getSettings, updateTuning, onClose, onLock, onVaultChanged, onToast, appVersion = '1.3.0' }) {
     this.mountEl = mountEl;
-    this.transport = transport;
-    this.protocol = protocol;
+    this.peerManager = peerManager;
     this.vault = vault;
     this.getSettings = getSettings;
     this.updateTuning = updateTuning;
@@ -17,14 +16,51 @@ export class DevToolsPanel {
     this.onLock = onLock;
     this.onVaultChanged = onVaultChanged;
     this.onToast = onToast;
+    this.appVersion = appVersion;
 
     this.activeTab = 'logs'; // logs | transport | tuning | storage | caps
+    this.selectedPeerKey = null;
     this.levelFilter = 'all';
     this.searchQuery = '';
     this.autoScroll = true;
     this.isOpen = false;
     this._unsubs = [];
     this._built = false;
+  }
+
+  _getInspectedSession() {
+    if (this.selectedPeerKey) {
+      const s = this.peerManager.getSession(this.selectedPeerKey);
+      if (s) return s;
+    }
+    const active = this.peerManager.getActiveSession();
+    if (active) {
+      this.selectedPeerKey = active.key;
+      return active;
+    }
+    const all = this.peerManager.getAllSessions();
+    return all[0] || null;
+  }
+
+  _renderPeerSelector(onPick) {
+    const sessions = this.peerManager.getAllSessions().filter((s) => s.transport.isOpen || s.transport.lastLocalSignal);
+    if (sessions.length === 0) return null;
+    const current = this._getInspectedSession();
+    const sel = el('select', {
+      class: 'select',
+      style: { width: 'auto', minWidth: '170px', padding: '4px 8px', fontSize: 'var(--text-xs)' },
+      onChange: (e) => {
+        this.selectedPeerKey = e.target.value;
+        onPick?.();
+      },
+    }, sessions.map((s) => {
+      const label = `${s.remoteInfo?.deviceName || s.peerName || 'Peer'} (${s.transport.isOpen ? s.transport.mode : s.transport.state})`;
+      return el('option', { value: s.key, selected: current?.key === s.key }, label);
+    }));
+    return el('div', { class: 'row-inline', style: { gap: '8px' } },
+      el('span', { class: 'field-label' }, 'Inspect peer:'),
+      sel
+    );
   }
 
   open() {
@@ -108,8 +144,17 @@ export class DevToolsPanel {
       })
     );
     this._unsubs.push(
-      this.transport.on('stats', (snap) => {
-        if (this.isOpen && this.activeTab === 'transport') this._updateTransportValues(snap);
+      this.peerManager.on('stats', ({ sessionKey, snap }) => {
+        if (!this.isOpen || this.activeTab !== 'transport') return;
+        const cur = this._getInspectedSession();
+        if (cur && cur.key === sessionKey) this._updateTransportValues(snap);
+      })
+    );
+    this._unsubs.push(
+      this.peerManager.on('peers', () => {
+        if (!this.isOpen) return;
+        if (this.activeTab === 'transport') this._renderTransport();
+        else if (this.activeTab === 'tuning') this._renderTuning();
       })
     );
   }
@@ -247,7 +292,17 @@ export class DevToolsPanel {
   /* TAB 2: TRANSPORT & SDP */
   _renderTransport() {
     clearEl(this.bodyEl);
-    const snap = this.transport.getStatsSnapshot();
+    const selector = this._renderPeerSelector(() => this._renderTransport());
+    if (selector) this.bodyEl.appendChild(selector);
+
+    const session = this._getInspectedSession();
+    if (!session) {
+      this._statEls = null;
+      this.sparkCanvas = null;
+      this.bodyEl.appendChild(el('p', { class: 'hint', style: { margin: 0 } }, 'No active or pending peer connections. Open Connect to inspect WebRTC candidates, latency, and throughput.'));
+      return;
+    }
+    const snap = session.transport.getStatsSnapshot();
 
     this._statEls = {
       mode: el('span', { class: 'stat-v' }),
@@ -278,12 +333,12 @@ export class DevToolsPanel {
     this.bodyEl.appendChild(
       el('div', { class: 'sparkline-box' },
         el('div', { class: 'row-between' },
-          el('span', { class: 'stat-k' }, 'Live Throughput Sparkline (TX teal / RX blue, 60s)'),
+          el('span', { class: 'stat-k' }, 'Live Throughput Sparkline (TX solid / RX dashed, 60s)'),
           el('button', {
             class: 'btn btn-secondary btn-sm',
             onClick: async () => {
               try {
-                const res = await this.protocol.ping();
+                const res = await session.protocol.ping();
                 this.onToast(`Peer Ping RTT: ${res.rttMs} ms`, 'ok');
                 logger.proto('proto', `PING reply from "${res.deviceName}"`, res);
               } catch (err) {
@@ -297,7 +352,7 @@ export class DevToolsPanel {
     );
 
     // SDP Inspector
-    const localSig = this.transport.lastLocalSignal;
+    const localSig = session.transport.lastLocalSignal;
     if (localSig) {
       const ratioPct = Math.round((1 - localSig.ratio) * 100);
       this.bodyEl.appendChild(
@@ -352,9 +407,11 @@ export class DevToolsPanel {
     ctx.clearRect(0, 0, w, h);
 
     const max = Math.max(1024, ...history.map((p) => Math.max(p.txBps, p.rxBps)));
-    const drawSeries = (key, color) => {
+    const drawSeries = (key, color, dash = []) => {
       if (history.length < 2) return;
+      ctx.save();
       ctx.beginPath();
+      ctx.setLineDash(dash);
       ctx.strokeStyle = color;
       ctx.lineWidth = 2;
       history.forEach((pt, idx) => {
@@ -364,10 +421,11 @@ export class DevToolsPanel {
         else ctx.lineTo(x, y);
       });
       ctx.stroke();
+      ctx.restore();
     };
     const isDark = document.documentElement.dataset.theme === 'dark';
-    drawSeries('txBps', isDark ? '#38b5c2' : '#0b6b74');
-    drawSeries('rxBps', isDark ? '#62a3eb' : '#1d5fa7');
+    drawSeries('txBps', isDark ? '#fafafa' : '#0a0a0a');
+    drawSeries('rxBps', isDark ? '#888888' : '#737373', [4, 3]);
   }
 
   /* TAB 3: TUNING & BENCHMARK */
@@ -457,10 +515,16 @@ export class DevToolsPanel {
 
     const benchOut = el('span', { class: 'badge' }, 'Idle');
     const runBench = async (mb) => {
+      const session = this._getInspectedSession();
+      if (!session || !session.transport.isOpen) {
+        benchOut.className = 'badge warn';
+        benchOut.textContent = 'Connect a peer first';
+        return;
+      }
       try {
-        benchOut.className = 'badge accent';
+        benchOut.className = 'badge';
         benchOut.textContent = `Sending ${mb} MB…`;
-        const res = await this.protocol.runBenchmark(mb * 1024 * 1024);
+        const res = await session.protocol.runBenchmark(mb * 1024 * 1024);
         benchOut.className = 'badge ok';
         benchOut.textContent = `${res.mbs} MB/s (${res.ms} ms RX)`;
       } catch (err) {
@@ -469,6 +533,8 @@ export class DevToolsPanel {
       }
     };
 
+    const peerSel = this._renderPeerSelector(() => this._renderTuning());
+    if (peerSel) this.bodyEl.appendChild(peerSel);
     this.bodyEl.appendChild(internetRow);
     this.bodyEl.appendChild(grid);
     this.bodyEl.appendChild(toggles);
@@ -628,9 +694,14 @@ export class DevToolsPanel {
 
   async _exportDiagnostics() {
     const stats = await this.vault.getStats().catch(() => null);
+    const sessions = this.peerManager.getAllSessions().map((s) => ({
+      key: s.key,
+      peerName: s.remoteInfo?.deviceName || s.peerName || 'Peer',
+      stats: s.transport.getStatsSnapshot(),
+    }));
     const report = {
       generatedAt: new Date().toISOString(),
-      app: 'Fero 1.2.1',
+      app: `Fero ${this.appVersion}`,
       userAgent: navigator.userAgent,
       secureContext: window.isSecureContext,
       capabilities: {
@@ -642,7 +713,7 @@ export class DevToolsPanel {
         barcodeDetector: typeof window.BarcodeDetector !== 'undefined',
         serviceWorker: 'serviceWorker' in navigator,
       },
-      transport: this.transport.getStatsSnapshot(),
+      peers: sessions,
       vault: stats,
       recentLogs: logger.snapshot().slice(-200),
     };
