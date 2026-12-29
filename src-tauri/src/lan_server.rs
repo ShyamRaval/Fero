@@ -219,12 +219,13 @@ async fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     body.truncate(content_len);
 
     let (path, qs) = raw_target.split_once('?').unwrap_or((&raw_target, ""));
+    let decoded_path = percent_decode(path);
     let query = parse_query(qs);
 
     Some(HttpRequest {
         method,
         raw_path: raw_target,
-        path: percent_decode(path),
+        path: decoded_path,
         query,
         body,
     })

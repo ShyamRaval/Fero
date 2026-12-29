@@ -204,10 +204,12 @@ pub fn run() {
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
             let st = app_handle.state::<AppState>();
-            if let Some(lan) = st.lan.lock().unwrap().take() {
+            let lan = st.lan.lock().unwrap().take();
+            if let Some(lan) = lan {
                 lan.shutdown();
             }
-            if let Some(m) = st.mdns.lock().unwrap().take() {
+            let mdns = st.mdns.lock().unwrap().take();
+            if let Some(m) = mdns {
                 m.shutdown();
             }
         }
