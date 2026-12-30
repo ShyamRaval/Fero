@@ -12,7 +12,7 @@ import {
   isTauriRuntime, isTauriDesktop, checkForAppUpdate, installTauriUpdate, RELEASE_LATEST_PAGE,
 } from './updater.js';
 
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.0.1';
 const IS_NATIVE = isTauriRuntime();
 const IS_GUEST = Boolean(document.querySelector('meta[name="fero-guest"]'));
 const GUEST_HOST_NAME = document.querySelector('meta[name="fero-host-name"]')?.getAttribute('content') || 'Fero Host';

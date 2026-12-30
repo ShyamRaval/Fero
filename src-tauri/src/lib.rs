@@ -142,20 +142,6 @@ fn save_config(path: &PathBuf, cfg: &PersistedConfig) {
     }
 }
 
-fn resolve_static_root(app: &tauri::AppHandle) -> PathBuf {
-    if let Ok(res_dir) = app.path().resource_dir() {
-        let bundled = res_dir.join("www");
-        if bundled.join("index.html").is_file() {
-            return bundled;
-        }
-    }
-    let dev_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist");
-    if dev_dist.join("index.html").is_file() {
-        return dev_dist;
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
-}
-
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn has_updater_pubkey(app: &tauri::AppHandle) -> bool {
     app.config()
@@ -539,7 +525,6 @@ pub fn run() {
 
             let (cfg_path, cfg) = load_or_create_config(app.handle());
             let app_handle = app.handle().clone();
-            let static_root = resolve_static_root(&app_handle);
             let version = app.package_info().version.to_string();
             let share_dir = PathBuf::from(&cfg.share_dir);
             let host_id = cfg.device_id.clone();
@@ -562,7 +547,6 @@ pub fn run() {
                 ensure_seeded(&share_dir).await;
                 match lan_server::start_lan_server(
                     app_handle.clone(),
-                    static_root,
                     &version,
                     friendly_os(),
                     shared_cfg,

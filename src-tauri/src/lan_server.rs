@@ -13,7 +13,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -89,6 +89,8 @@ pub struct PeerHelloEvent {
     pub os: String,
 }
 
+include!(concat!(env!("OUT_DIR"), "/embedded_www.rs"));
+
 #[derive(Clone, Debug)]
 struct HubClient {
     name: String,
@@ -104,7 +106,6 @@ pub struct SharedConfig {
 
 pub struct HubState {
     pub app: AppHandle,
-    pub static_root: PathBuf,
     pub lan_ip: String,
     pub port: u16,
     pub version: String,
@@ -207,7 +208,6 @@ pub fn now_millis() -> u64 {
 
 pub async fn start_lan_server(
     app: AppHandle,
-    static_root: PathBuf,
     version: &str,
     os_name: &str,
     config: SharedConfig,
@@ -226,7 +226,6 @@ pub async fn start_lan_server(
 
     let state = Arc::new(HubState {
         app,
-        static_root,
         lan_ip,
         port,
         version: version.to_string(),
@@ -451,31 +450,17 @@ async fn write_json(stream: &mut TcpStream, status: &str, val: &serde_json::Valu
     .await
 }
 
-fn resolve_static_path(root: &Path, req_path: &str) -> Option<PathBuf> {
+fn find_embedded_file(req_path: &str) -> Option<(&'static str, &'static str, &'static [u8])> {
     let trimmed = req_path.trim_start_matches('/');
+    let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
     let rel = if trimmed.is_empty() { "index.html" } else { trimmed };
-    let candidate = Path::new(rel);
-    let mut clean = PathBuf::new();
-    for comp in candidate.components() {
-        match comp {
-            Component::Normal(seg) => {
-                let s = seg.to_string_lossy();
-                if s.starts_with('.') {
-                    return None;
-                }
-                clean.push(seg);
-            }
-            Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    let full = root.join(clean);
-    let canon_root = root.canonicalize().ok()?;
-    let canon_full = full.canonicalize().ok()?;
-    if !canon_full.starts_with(&canon_root) || !canon_full.is_file() {
+    if rel.contains("..") || rel.starts_with('.') {
         return None;
     }
-    Some(canon_full)
+    EMBEDDED_FILES
+        .iter()
+        .copied()
+        .find(|(key, _, _)| *key == rel)
 }
 
 #[derive(Deserialize)]
@@ -1057,36 +1042,32 @@ async fn handle_connection(
                 Err(e) => return write_json(&mut stream, "400 Bad Request", &json!({ "error": e })).await,
             }
         }
+        ("GET", "/favicon.ico") | ("HEAD", "/favicon.ico") => {
+            return write_response(&mut stream, "204 No Content", "image/x-icon", &[], b"").await;
+        }
         ("GET", _) | ("HEAD", _) => {
-            let file_path = match resolve_static_path(&state.static_root, &req.path) {
-                Some(p) => p,
+            let (rel_key, mime, raw_bytes) = match find_embedded_file(&req.path) {
+                Some(entry) => entry,
                 None => {
                     return write_response(&mut stream, "404 Not Found", "text/plain; charset=utf-8", &[], b"Not Found").await;
                 }
             };
-            let is_index = file_path.file_name().and_then(|n| n.to_str()) == Some("index.html");
-            let mut data = match tokio::fs::read(&file_path).await {
-                Ok(d) => d,
-                Err(_) => return write_response(&mut stream, "500 Internal Server Error", "text/plain", &[], b"Read error").await,
-            };
-            let mime = match file_path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                "js" | "mjs" => "text/javascript; charset=utf-8".to_string(),
-                "svg" => "image/svg+xml".to_string(),
-                "css" => "text/css; charset=utf-8".to_string(),
-                "html" => "text/html; charset=utf-8".to_string(),
-                _ => mime_guess::from_path(&file_path).first_or_octet_stream().to_string(),
-            };
+            let is_index = rel_key == "index.html";
             let cache_hdr = if is_index { "no-store" } else { "public, max-age=120" };
-            if is_index {
+            let owned_data: Vec<u8>;
+            let data: &[u8] = if is_index {
                 let cfg = snapshot_config(&state);
                 let host_attr = escape_html_attr(&cfg.device_name);
                 let url_attr = escape_html_attr(&state.lan_url());
-                let html = String::from_utf8_lossy(&data);
+                let html = String::from_utf8_lossy(raw_bytes);
                 let meta = format!(
                     "  <meta name=\"fero-guest\" content=\"1\">\n  <meta name=\"fero-host-name\" content=\"{host_attr}\">\n  <meta name=\"fero-lan-url\" content=\"{url_attr}\">\n</head>"
                 );
-                data = html.replacen("</head>", &meta, 1).into_bytes();
-            }
+                owned_data = html.replacen("</head>", &meta, 1).into_bytes();
+                &owned_data
+            } else {
+                raw_bytes
+            };
             if req.method == "HEAD" {
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: {cache_hdr}\r\nConnection: close\r\n\r\n",
@@ -1097,9 +1078,9 @@ async fn handle_connection(
             return write_response(
                 &mut stream,
                 "200 OK",
-                &mime,
+                mime,
                 &[("Cache-Control", cache_hdr)],
-                &data,
+                data,
             )
             .await;
         }

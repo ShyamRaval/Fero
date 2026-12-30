@@ -9,7 +9,7 @@ on:
       release_tag:
         description: 'Release tag to publish assets to (e.g. v2.0.0)'
         required: false
-        default: 'v2.0.0'
+        default: 'v2.0.1'
       android_only:
         description: 'Build & upload Android APK only'
         type: boolean
@@ -76,7 +76,7 @@ jobs:
         with:
           tagName: ${{ inputs.release_tag || github.ref_name }}
           releaseName: 'Fero ${{ inputs.release_tag || github.ref_name }}'
-          releaseBody: 'Fero v2.0.0 — Full native LAN file sharing (Xender-simple radar, direct streaming, multi-peer, zero-install browser guest mode). Free & open-source.'
+          releaseBody: 'Fero v2.0.1 — Fixes "Not Found" when opening the browser guest link by embedding the guest UI directly inside the native binary on Android, Windows, macOS, and Linux.'
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
