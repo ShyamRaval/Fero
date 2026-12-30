@@ -34,6 +34,8 @@ struct PersistedConfig {
     theme: String,
     #[serde(rename = "autoCheckUpdates")]
     auto_check_updates: bool,
+    #[serde(rename = "internetTransfer", default)]
+    internet_transfer: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -52,6 +54,8 @@ struct NativeBootstrap {
     theme: String,
     #[serde(rename = "autoCheckUpdates")]
     auto_check_updates: bool,
+    #[serde(rename = "internetTransfer")]
+    internet_transfer: bool,
     #[serde(rename = "lanInfo")]
     lan_info: Option<LanInfo>,
 }
@@ -90,10 +94,33 @@ fn default_device_name(id: &str) -> String {
     format!("{} {} · {}{}", adjs[sum % adjs.len()], nouns[(sum >> 4) % nouns.len()], t1, t2)
 }
 
+fn try_writable_dir(path: &PathBuf) -> bool {
+    if std::fs::create_dir_all(path).is_err() {
+        return false;
+    }
+    let probe = path.join(".fero_write_test");
+    if std::fs::write(&probe, b"ok").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        return true;
+    }
+    false
+}
+
 fn default_share_dir(app: &tauri::AppHandle) -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        let public_dl = PathBuf::from("/storage/emulated/0/Download/Fero");
+        if try_writable_dir(&public_dl) {
+            return public_dl;
+        }
+        let ext_data = PathBuf::from("/storage/emulated/0/Android/data/io.github.shyamraval.fero/files/Fero");
+        if try_writable_dir(&ext_data) {
+            return ext_data;
+        }
+    }
     if let Ok(dl) = app.path().download_dir() {
         let p = dl.join("Fero");
-        if std::fs::create_dir_all(&p).is_ok() {
+        if try_writable_dir(&p) {
             return p;
         }
     }
@@ -131,6 +158,7 @@ fn load_or_create_config(app: &tauri::AppHandle) -> (PathBuf, PersistedConfig) {
         perms: SharePerms::default(),
         theme: "dark".to_string(),
         auto_check_updates: true,
+        internet_transfer: false,
     };
     save_config(&cfg_path, &cfg);
     (cfg_path, cfg)
@@ -172,6 +200,7 @@ fn build_bootstrap(app: &tauri::AppHandle, state: &AppState) -> NativeBootstrap 
         perms: cfg.perms,
         theme: cfg.theme,
         auto_check_updates: cfg.auto_check_updates,
+        internet_transfer: cfg.internet_transfer,
         lan_info,
     }
 }
@@ -224,13 +253,21 @@ fn set_perms(perms: SharePerms, state: State<'_, AppState>) -> Result<(), String
 }
 
 #[tauri::command]
-fn set_prefs(theme: Option<String>, auto_check_updates: Option<bool>, state: State<'_, AppState>) {
+fn set_prefs(
+    theme: Option<String>,
+    auto_check_updates: Option<bool>,
+    internet_transfer: Option<bool>,
+    state: State<'_, AppState>,
+) {
     let mut cfg = state.config.lock().unwrap();
     if let Some(t) = theme {
         cfg.theme = t;
     }
     if let Some(a) = auto_check_updates {
         cfg.auto_check_updates = a;
+    }
+    if let Some(i) = internet_transfer {
+        cfg.internet_transfer = i;
     }
     save_config(&state.config_path, &cfg);
 }

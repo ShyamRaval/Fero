@@ -262,13 +262,14 @@
 }
 
 .hero-card.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-ink);
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
 }
 
 .hero-card.primary:hover {
-  background: var(--accent-hover);
+  background: var(--bg-hover);
+  border-color: var(--accent);
 }
 
 .hero-card-icon {
@@ -280,16 +281,13 @@
   justify-content: center;
   background: var(--bg-subtle);
   color: var(--text-primary);
+  border: 1px solid var(--border);
 }
 
 .hero-card.primary .hero-card-icon {
-  background: rgba(255, 255, 255, 0.16);
-  color: #ffffff;
-}
-
-[data-theme="dark"] .hero-card.primary .hero-card-icon {
-  background: rgba(0, 0, 0, 0.12);
-  color: #000000;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
 }
 
 .hero-card-title {
@@ -306,8 +304,8 @@
 }
 
 .hero-card.primary .hero-card-desc {
-  color: var(--accent-ink);
-  opacity: 0.72;
+  color: var(--text-secondary);
+  opacity: 1;
 }
 
 /* Nearby Devices Radar Section */

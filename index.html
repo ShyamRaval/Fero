@@ -31,6 +31,10 @@
           <span id="ico-home"></span>
           <span class="header-label-hide-sm">Nearby</span>
         </button>
+        <button type="button" class="header-btn hide-xs" id="nav-connections" title="Connections">
+          <span id="ico-connections"></span>
+          <span class="header-label-hide-sm">Connections</span>
+        </button>
         <button type="button" class="header-btn hide-xs" id="nav-files" title="Browse files">
           <span id="ico-files"></span>
           <span class="header-label-hide-sm">Files</span>
@@ -40,8 +44,7 @@
           <span class="header-label-hide-sm">Transfers</span>
           <span class="badge-count hidden" id="transfer-badge">0</span>
         </button>
-        <button type="button" class="header-btn icon-only" id="btn-theme" title="Toggle light/dark theme" aria-label="Toggle theme"></button>
-        <button type="button" class="header-btn icon-only hide-xs" id="btn-settings" title="Settings" aria-label="Settings"></button>
+        <button type="button" class="header-btn icon-only" id="btn-settings" title="Settings" aria-label="Settings"></button>
       </div>
     </header>
 
@@ -58,11 +61,15 @@
     <!-- Hidden Developer Mode Console (unlocked with 7 taps in Settings -> About) -->
     <aside class="devtools-dock hidden" id="devtools-dock" aria-label="Developer Mode"></aside>
 
-    <!-- Mobile Bottom Navigation (single Settings icon across breakpoints) -->
+    <!-- Mobile Bottom Navigation -->
     <nav class="mobile-nav hidden" id="mobile-nav" aria-label="Navigation">
       <button type="button" class="mobile-nav-btn active" id="mnav-home">
         <span id="mico-home"></span>
         <span>Nearby</span>
+      </button>
+      <button type="button" class="mobile-nav-btn" id="mnav-connections">
+        <span id="mico-connections"></span>
+        <span>Connections</span>
       </button>
       <button type="button" class="mobile-nav-btn" id="mnav-files">
         <span id="mico-files"></span>
@@ -72,10 +79,6 @@
         <span id="mico-transfers"></span>
         <span>Transfers</span>
         <span class="badge-count mobile-nav-badge hidden" id="mob-transfer-badge">0</span>
-      </button>
-      <button type="button" class="mobile-nav-btn" id="mnav-settings">
-        <span id="mico-settings"></span>
-        <span>Settings</span>
       </button>
     </nav>
   </div>

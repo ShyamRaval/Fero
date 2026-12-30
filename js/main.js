@@ -12,7 +12,7 @@ import {
   isTauriRuntime, isTauriDesktop, checkForAppUpdate, installTauriUpdate, RELEASE_LATEST_PAGE,
 } from './updater.js';
 
-const APP_VERSION = '2.0.1';
+const APP_VERSION = '2.1.0';
 const IS_NATIVE = isTauriRuntime();
 const IS_GUEST = Boolean(document.querySelector('meta[name="fero-guest"]'));
 const GUEST_HOST_NAME = document.querySelector('meta[name="fero-host-name"]')?.getAttribute('content') || 'Fero Host';
@@ -31,6 +31,7 @@ const state = {
   perms: { browse: true, upload: true, delete: false },
   theme: 'dark',
   autoCheckUpdates: IS_NATIVE,
+  internetTransfer: false,
   devUnlocked: false,
   devMode: false,
 
@@ -103,13 +104,14 @@ function initIcons() {
     if (n) { clearEl(n); n.appendChild(icon(name, size)); }
   };
   put('ico-home', 'laptop', 15);
+  put('ico-connections', 'wifi', 15);
   put('ico-files', 'folder', 15);
   put('ico-transfers', 'swap', 15);
   put('btn-settings', 'settings', 16);
   put('mico-home', 'laptop', 19);
+  put('mico-connections', 'wifi', 19);
   put('mico-files', 'folder', 19);
   put('mico-transfers', 'swap', 19);
-  put('mico-settings', 'settings', 19);
 }
 
 /* Transfers helpers */
@@ -963,12 +965,22 @@ function renderFiles() {
    VIEW 3: ZERO-INSTALL WEB GUEST MODE
    (When a phone/PC without Fero opens http://<host-ip>:4183/)
    =========================== */
+function detectOsDownload() {
+  const ua = navigator.userAgent || '';
+  const base = `https://github.com/ShyamRaval/Fero/releases/download/v${APP_VERSION}`;
+  if (/android/i.test(ua)) return { os: 'Android', label: 'Get Android App', url: `${base}/Fero-v${APP_VERSION}-android-arm64.apk` };
+  if (/windows|win32|win64/i.test(ua)) return { os: 'Windows', label: 'Get Windows App', url: `${base}/Fero_${APP_VERSION}_x64-setup.exe` };
+  if (/macintosh|mac os x/i.test(ua)) return { os: 'macOS', label: 'Get macOS App', url: `${base}/Fero_${APP_VERSION}_aarch64.dmg` };
+  if (/linux/i.test(ua)) return { os: 'Linux', label: 'Get Linux App', url: `${base}/Fero_${APP_VERSION}_amd64.AppImage` };
+  return { os: 'All devices', label: 'Download Fero', url: RELEASE_LATEST_PAGE };
+}
+
 let guestEventSource = null;
 async function initGuestMode() {
-  document.getElementById('nav-home').classList.add('hidden');
-  document.getElementById('nav-files').classList.add('hidden');
-  document.getElementById('btn-settings').classList.add('hidden');
-  document.getElementById('mobile-nav').classList.add('hidden');
+  document.getElementById('nav-home')?.classList.add('hidden');
+  document.getElementById('nav-connections')?.classList.add('hidden');
+  document.getElementById('nav-files')?.classList.add('hidden');
+  document.getElementById('mobile-nav')?.classList.add('hidden');
   updateStatusPill();
 
   try {
@@ -1061,6 +1073,7 @@ function renderGuestView() {
     crumbs.appendChild(el('button', { class: 'crumb-btn', onClick: () => { state.localPath = t; refreshGuestFiles(); } }, seg));
   });
 
+  const dl = detectOsDownload();
   stage.appendChild(
     el('div', { class: 'home-wrap', style: { maxWidth: '720px' } },
       el('div', { class: 'identity-hero' },
@@ -1068,14 +1081,22 @@ function renderGuestView() {
           el('div', { class: 'device-avatar', style: { background: deviceColor(GUEST_HOST_NAME) } }, deviceInitials(GUEST_HOST_NAME)),
           el('div', null,
             el('div', { class: 'identity-hero-name' }, GUEST_HOST_NAME),
-            el('div', { class: 'identity-hero-sub' }, 'Direct Wi-Fi · No install needed')
+            el('div', { class: 'identity-hero-sub' }, `Direct Wi-Fi · No install needed`)
           )
         ),
-        state.perms.upload ? el('button', {
-          type: 'button',
-          class: 'btn btn-primary',
-          onClick: () => document.getElementById('picker-guest-upload').click(),
-        }, icon('upload', 15), 'Send files') : null
+        el('div', { class: 'row-inline', style: { flexWrap: 'wrap', justifyContent: 'flex-end' } },
+          el('a', {
+            href: dl.url,
+            target: '_blank',
+            rel: 'noopener',
+            class: 'btn btn-secondary btn-sm',
+          }, icon('download', 13), dl.label),
+          state.perms.upload ? el('button', {
+            type: 'button',
+            class: 'btn btn-primary btn-sm',
+            onClick: () => document.getElementById('picker-guest-upload').click(),
+          }, icon('upload', 14), 'Send files') : null
+        )
       ),
       el('div', { class: 'explorer-card', style: { minHeight: '300px' } },
         el('div', { class: 'explorer-bar' },
@@ -1258,6 +1279,33 @@ function openSettingsModal() {
         ),
         el('div', { class: 'divider' }),
         el('div', { class: 'field' },
+          el('label', null, 'Transfer Mode'),
+          el('div', { class: 'switch-row' },
+            el('div', { class: 'switch-info' },
+              el('span', { class: 'switch-title' }, 'Internet transfer'),
+              el('span', { class: 'switch-desc' }, 'Share across networks when away from local Wi-Fi. Local LAN always stays primary.')
+            ),
+            el('label', { class: 'switch' },
+              el('input', {
+                type: 'checkbox',
+                checked: Boolean(state.internetTransfer),
+                onChange: (ev) => {
+                  state.internetTransfer = ev.target.checked;
+                  if (IS_NATIVE) {
+                    invoke('set_prefs', { internetTransfer: state.internetTransfer }).catch(() => {});
+                  } else {
+                    try { localStorage.setItem('fero.internetTransfer', state.internetTransfer ? '1' : '0'); } catch {}
+                  }
+                  showToast(state.internetTransfer ? 'Internet transfer enabled (LAN stays primary)' : 'LAN-only mode enabled', 'ok');
+                  renderCurrent();
+                },
+              }),
+              el('span', { class: 'switch-track' })
+            )
+          )
+        ),
+        el('div', { class: 'divider' }),
+        el('div', { class: 'field' },
           el('label', null, 'Updates'),
           el('div', { class: 'switch-row' },
             el('div', { class: 'switch-info' },
@@ -1325,22 +1373,17 @@ function toggleDevMode(forceVal) {
 
 /* Wire Global Events */
 function bindGlobalEvents() {
-  document.getElementById('btn-theme').addEventListener('click', () => {
-    const cur = document.documentElement.dataset.theme;
-    state.theme = cur === 'dark' ? 'light' : 'dark';
-    applyTheme();
-    if (IS_NATIVE) invoke('set_prefs', { theme: state.theme }).catch(() => {});
-  });
-  document.getElementById('btn-status-pill').addEventListener('click', () => { if (IS_NATIVE) switchTab('home'); });
-  document.getElementById('nav-home').addEventListener('click', () => switchTab('home'));
-  document.getElementById('nav-files').addEventListener('click', () => switchTab('files'));
-  document.getElementById('btn-transfers').addEventListener('click', openTransfersDrawer);
-  document.getElementById('btn-settings').addEventListener('click', openSettingsModal);
+  document.getElementById('btn-status-pill')?.addEventListener('click', () => { if (IS_NATIVE) switchTab('connections'); });
+  document.getElementById('nav-home')?.addEventListener('click', () => switchTab('home'));
+  document.getElementById('nav-connections')?.addEventListener('click', () => switchTab('connections'));
+  document.getElementById('nav-files')?.addEventListener('click', () => switchTab('files'));
+  document.getElementById('btn-transfers')?.addEventListener('click', openTransfersDrawer);
+  document.getElementById('btn-settings')?.addEventListener('click', openSettingsModal);
 
-  document.getElementById('mnav-home').addEventListener('click', () => switchTab('home'));
-  document.getElementById('mnav-files').addEventListener('click', () => switchTab('files'));
-  document.getElementById('mnav-transfers').addEventListener('click', openTransfersDrawer);
-  document.getElementById('mnav-settings').addEventListener('click', openSettingsModal);
+  document.getElementById('mnav-home')?.addEventListener('click', () => switchTab('home'));
+  document.getElementById('mnav-connections')?.addEventListener('click', () => switchTab('connections'));
+  document.getElementById('mnav-files')?.addEventListener('click', () => switchTab('files'));
+  document.getElementById('mnav-transfers')?.addEventListener('click', openTransfersDrawer);
 
   document.getElementById('btn-update-action').addEventListener('click', async () => {
     const rel = state.availableRelease;
