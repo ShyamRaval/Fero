@@ -3,7 +3,7 @@ import {
   el, clearEl, formatBytes, formatSpeed, formatDuration, copyText, fileKind,
 } from './utils.js';
 import { createQrSvgElement } from './qr.js';
-import { deviceColor, deviceInitials } from './names.js';
+import { deviceColor, deviceInitials, deviceAvatarSvg } from './names.js';
 import { logger } from './logger.js';
 import { icon, iconForKind } from './ui/icons.js';
 import { renderTransfersList } from './ui/transfers.js';
@@ -12,7 +12,7 @@ import {
   isTauriRuntime, isTauriDesktop, checkForAppUpdate, installTauriUpdate, RELEASE_LATEST_PAGE,
 } from './updater.js';
 
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.2.0';
 const IS_NATIVE = isTauriRuntime();
 const IS_GUEST = Boolean(document.querySelector('meta[name="fero-guest"]'));
 const GUEST_HOST_NAME = document.querySelector('meta[name="fero-host-name"]')?.getAttribute('content') || 'Fero Host';
@@ -28,10 +28,12 @@ const state = {
   os: 'Device',
   shareDir: '',
   shareDirName: 'Fero',
-  perms: { browse: true, upload: true, delete: false },
+  perms: { browse: false, upload: true, delete: false },
   theme: 'dark',
   autoCheckUpdates: IS_NATIVE,
-  internetTransfer: false,
+  internetTransfer: false, // always off by default, session-only
+  lastActivityAt: Date.now(),
+  idleTimeoutMins: 15,
   devUnlocked: false,
   devMode: false,
 
@@ -41,10 +43,13 @@ const state = {
   mdnsPeers: new Map(),     // id -> peer
   scanPeers: new Map(),     // id -> peer
   connectedPeers: new Map(), // id -> { id, name, os, url, perms, path, entries, loading, error, selected }
+  groups: (() => {
+    try { return JSON.parse(localStorage.getItem('fero.groups') || '[]'); } catch { return []; }
+  })(),
   scanning: false,
 
   // Navigation
-  tab: 'home',              // 'home' | 'files'
+  tab: 'home',              // 'home' | 'connections' | 'files' | 'transfers'
   activeFileTarget: 'local', // 'local' | peerId
   localPath: '/',
   localEntries: [],
@@ -424,17 +429,184 @@ function updateStatusPill() {
   }
 }
 
+function saveGroups() {
+  try { localStorage.setItem('fero.groups', JSON.stringify(state.groups)); } catch { /* noop */ }
+}
+
+function touchActivity() {
+  state.lastActivityAt = Date.now();
+}
+
 function switchTab(nextTab) {
+  touchActivity();
   state.tab = nextTab;
-  document.getElementById('nav-home').classList.toggle('active', nextTab === 'home');
-  document.getElementById('nav-files').classList.toggle('active', nextTab === 'files');
-  document.getElementById('mnav-home').classList.toggle('active', nextTab === 'home');
-  document.getElementById('mnav-files').classList.toggle('active', nextTab === 'files');
+  document.getElementById('nav-home')?.classList.toggle('active', nextTab === 'home');
+  document.getElementById('nav-connections')?.classList.toggle('active', nextTab === 'connections');
+  document.getElementById('nav-files')?.classList.toggle('active', nextTab === 'files');
+  document.getElementById('btn-transfers')?.classList.toggle('active', nextTab === 'transfers');
+  document.getElementById('mnav-home')?.classList.toggle('active', nextTab === 'home');
+  document.getElementById('mnav-connections')?.classList.toggle('active', nextTab === 'connections');
+  document.getElementById('mnav-files')?.classList.toggle('active', nextTab === 'files');
+  document.getElementById('mnav-transfers')?.classList.toggle('active', nextTab === 'transfers');
   if (nextTab === 'files') {
     if (state.activeFileTarget === 'local') refreshLocalFiles();
     else refreshPeerFiles(state.connectedPeers.get(state.activeFileTarget));
   }
   renderCurrent();
+}
+
+function renderTransfersTab() {
+  const stage = document.getElementById('main-stage');
+  clearEl(stage);
+  const body = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } });
+  renderTransfersList(body, getTransfersSorted(), {
+    onOpenFolder: () => { if (IS_NATIVE) invoke('open_share_folder').catch(() => {}); },
+  });
+  stage.appendChild(
+    el('div', { class: 'home-wrap' },
+      el('div', { class: 'identity-hero' },
+        el('div', { class: 'identity-hero-left' },
+          deviceAvatarSvg(state.deviceId || state.deviceName, 40),
+          el('div', null,
+            el('div', { class: 'identity-hero-name' }, 'Transfers'),
+            el('div', { class: 'identity-hero-sub' }, `${state.transfers.size} item${state.transfers.size === 1 ? '' : 's'} this session`)
+          )
+        ),
+        el('button', {
+          class: 'btn btn-secondary btn-sm',
+          onClick: () => {
+            for (const [id, t] of state.transfers) {
+              if (t.status !== 'active') state.transfers.delete(id);
+            }
+            updateTransferBadges();
+            renderTransfersTab();
+          },
+        }, 'Clear done')
+      ),
+      body
+    )
+  );
+}
+
+function renderConnections() {
+  const stage = document.getElementById('main-stage');
+  clearEl(stage);
+  const connected = Array.from(state.connectedPeers.values());
+  const lanUrl = state.lanInfo?.lanUrl || '';
+
+  const peerListEl = connected.length
+    ? el('div', { class: 'peer-grid' },
+        ...connected.map((peer) => el('div', { class: 'peer-tile connected' },
+          deviceAvatarSvg(peer.id || peer.name, 40),
+          el('div', { class: 'peer-tile-name' }, peer.name),
+          el('div', { class: 'peer-tile-meta' }, `${peer.os || 'Device'} · Connected`),
+          el('div', { class: 'row-inline', style: { marginTop: '8px', flexWrap: 'wrap', justifyContent: 'center' } },
+            el('button', {
+              class: 'btn btn-secondary btn-sm',
+              onClick: () => { state.activeFileTarget = peer.id; switchTab('files'); },
+            }, 'Files'),
+            el('button', {
+              class: 'btn btn-ghost btn-sm',
+              onClick: () => {
+                state.connectedPeers.delete(peer.id);
+                state.pendingSendFiles = []; // privacy reset
+                updateStatusPill();
+                renderConnections();
+                showToast(`Disconnected ${peer.name}`, 'info');
+              },
+            }, 'Disconnect')
+          )
+        ))
+      )
+    : el('div', { class: 'radar-empty' }, 'No active connections yet. Tap Scan or Add IP to connect.');
+
+  const groupRows = state.groups.length
+    ? state.groups.map((g) => el('div', { class: 'f-row' },
+        deviceAvatarSvg(g.id, 34),
+        el('div', { class: 'f-info' },
+          el('div', { class: 'f-name' }, g.name),
+          el('div', { class: 'f-meta' }, `${(g.memberIds || []).length} device${(g.memberIds || []).length === 1 ? '' : 's'}`)
+        ),
+        el('button', {
+          class: 'btn btn-secondary btn-sm',
+          onClick: () => {
+            if (!connected.length) { showToast('Connect devices first', 'warn'); return; }
+            document.getElementById('picker-send-files').click();
+          },
+        }, icon('send', 12), 'Send'),
+        el('button', {
+          class: 'btn-icon',
+          title: 'Delete group',
+          onClick: () => {
+            state.groups = state.groups.filter((x) => x.id !== g.id);
+            saveGroups();
+            renderConnections();
+          },
+        }, icon('trash', 14))
+      ))
+    : [el('div', { class: 'radar-empty' }, 'Create a group to send files to multiple devices at once.')];
+
+  stage.appendChild(
+    el('div', { class: 'home-wrap' },
+      el('div', { class: 'identity-hero' },
+        el('div', { class: 'identity-hero-left' },
+          deviceAvatarSvg(state.deviceId || state.deviceName, 40),
+          el('div', null,
+            el('div', { class: 'identity-hero-name' }, 'Connections'),
+            el('div', { class: 'identity-hero-sub' }, state.internetTransfer ? 'LAN primary · Internet transfer ON (session)' : 'Local Wi-Fi only · Privacy mode')
+          )
+        ),
+        el('div', { class: 'row-inline', style: { flexWrap: 'nowrap' } },
+          el('button', {
+            class: 'btn btn-secondary btn-sm',
+            onClick: () => runScan(),
+          }, icon('refresh', 13), state.scanning ? 'Scanning…' : 'Scan'),
+          el('button', {
+            class: 'btn btn-primary btn-sm',
+            onClick: openAddIpModal,
+          }, icon('plus', 13), 'Add IP')
+        )
+      ),
+      el('div', { class: 'radar-card' },
+        el('div', { class: 'radar-head' },
+          el('span', { class: 'radar-title' }, `Connected Devices (${connected.length})`),
+          el('span', { class: 'badge' }, state.internetTransfer ? 'LAN + Internet' : 'LAN Only')
+        ),
+        peerListEl
+      ),
+      el('div', { class: 'radar-card' },
+        el('div', { class: 'radar-head' },
+          el('span', { class: 'radar-title' }, icon('users', 14), ` Groups (${state.groups.length})`),
+          el('button', {
+            class: 'btn btn-secondary btn-sm',
+            onClick: () => {
+              const name = window.prompt('Group name (e.g. Home Devices):');
+              if (!name || !name.trim()) return;
+              const memberIds = connected.map((p) => p.id);
+              state.groups.push({ id: `grp-${Date.now()}`, name: name.trim(), memberIds });
+              saveGroups();
+              renderConnections();
+              showToast(`Created group "${name.trim()}"`, 'ok');
+            },
+          }, icon('plus', 12), 'New group')
+        ),
+        el('div', { class: 'explorer-list' }, ...groupRows)
+      ),
+      lanUrl ? el('div', { class: 'radar-card' },
+        el('div', { class: 'radar-head' },
+          el('span', { class: 'radar-title' }, 'Invite device without the app')
+        ),
+        el('div', { class: 'hint' }, 'Share this link on the same Wi-Fi to send and receive files in any browser.'),
+        el('div', { class: 'row-between', style: { gap: '8px', flexWrap: 'wrap' } },
+          el('code', { class: 'web-join-url mono' }, lanUrl),
+          el('button', {
+            class: 'btn btn-secondary btn-sm',
+            onClick: async () => { await copyText(lanUrl); showToast('Link copied', 'ok'); },
+          }, icon('copy', 13), 'Copy')
+        )
+      ) : null
+    )
+  );
 }
 
 function renderCurrent() {
@@ -446,8 +618,10 @@ function renderCurrent() {
     renderDownloadLanding();
     return;
   }
-  if (state.tab === 'home') renderHome();
-  else renderFiles();
+  if (state.tab === 'connections') renderConnections();
+  else if (state.tab === 'files') renderFiles();
+  else if (state.tab === 'transfers') renderTransfersTab();
+  else renderHome();
 }
 
 /* ===========================
@@ -1338,6 +1512,34 @@ function openSettingsModal() {
             }, icon('refresh', 12), 'Check now')
           )
         ),
+        state.devUnlocked ? el('div', { class: 'divider' }) : null,
+        state.devUnlocked ? el('div', { class: 'field' },
+          el('label', null, 'Developer Options'),
+          el('div', { class: 'switch-row' },
+            el('div', { class: 'switch-info' },
+              el('span', { class: 'switch-title' }, 'Developer mode'),
+              el('span', { class: 'switch-desc' }, 'Show diagnostics console. Turn off to hide developer options again.')
+            ),
+            el('label', { class: 'switch' },
+              el('input', {
+                type: 'checkbox',
+                checked: Boolean(state.devMode),
+                onChange: (ev) => {
+                  if (!ev.target.checked) {
+                    state.devMode = false;
+                    state.devUnlocked = false;
+                    devtools?.close();
+                    close();
+                    showToast('Developer options turned off', 'info');
+                  } else {
+                    toggleDevMode(true);
+                  }
+                },
+              }),
+              el('span', { class: 'switch-track' })
+            )
+          )
+        ) : null,
         el('div', { class: 'divider' }),
         el('div', { class: 'about-row' },
           el('span', null, 'About Fero'),
@@ -1377,13 +1579,13 @@ function bindGlobalEvents() {
   document.getElementById('nav-home')?.addEventListener('click', () => switchTab('home'));
   document.getElementById('nav-connections')?.addEventListener('click', () => switchTab('connections'));
   document.getElementById('nav-files')?.addEventListener('click', () => switchTab('files'));
-  document.getElementById('btn-transfers')?.addEventListener('click', openTransfersDrawer);
+  document.getElementById('btn-transfers')?.addEventListener('click', () => switchTab('transfers'));
   document.getElementById('btn-settings')?.addEventListener('click', openSettingsModal);
 
   document.getElementById('mnav-home')?.addEventListener('click', () => switchTab('home'));
   document.getElementById('mnav-connections')?.addEventListener('click', () => switchTab('connections'));
   document.getElementById('mnav-files')?.addEventListener('click', () => switchTab('files'));
-  document.getElementById('mnav-transfers')?.addEventListener('click', openTransfersDrawer);
+  document.getElementById('mnav-transfers')?.addEventListener('click', () => switchTab('transfers'));
 
   document.getElementById('btn-update-action').addEventListener('click', async () => {
     const rel = state.availableRelease;

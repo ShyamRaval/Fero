@@ -4,7 +4,7 @@ import { logger } from '../logger.js';
 import { icon } from './icons.js';
 
 export class DevToolsPanel {
-  constructor(mountEl, { appVersion = '2.1.0', getSnapshot, onScanNow, onClose, onLock, onToast }) {
+  constructor(mountEl, { appVersion = '2.2.0', getSnapshot, onScanNow, onClose, onLock, onToast }) {
     this.mountEl = mountEl;
     this.appVersion = appVersion;
     this.getSnapshot = getSnapshot;
