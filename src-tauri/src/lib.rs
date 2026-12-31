@@ -6,20 +6,20 @@ mod lan_server;
 mod mdns;
 
 use fs_ops::{
-    delete_rel, ensure_seeded, friendly_os, list_dir, mkdir_rel, rename_rel, safe_join_existing,
-    FileEntry,
+    delete_rel, ensure_seeded, ensure_subdir, friendly_os, list_dir, mime_for_path, mkdir_rel,
+    rename_rel, safe_join_existing, unique_dest_path, FileEntry,
 };
 use lan_client::{
     http_get_json, http_post_json, pull_file_from_peer, scan_subnet_peers, send_file_to_peer,
     DiscoveredPeer,
 };
-use lan_server::{LanInfo, LanServerHandle, SharePerms, SharedConfig};
+use lan_server::{LanInfo, LanServerHandle, SharePerms, SharedConfig, SharedOffer};
 use mdns::MdnsHandle;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager, RunEvent, State};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +50,12 @@ struct NativeBootstrap {
     share_dir: String,
     #[serde(rename = "shareDirName")]
     share_dir_name: String,
+    #[serde(rename = "publicDir")]
+    public_dir: String,
+    #[serde(rename = "receivedDir")]
+    received_dir: String,
+    #[serde(rename = "localPreviewToken")]
+    local_preview_token: String,
     perms: SharePerms,
     theme: String,
     #[serde(rename = "autoCheckUpdates")]
@@ -184,12 +190,21 @@ fn has_updater_pubkey(app: &tauri::AppHandle) -> bool {
 
 fn build_bootstrap(app: &tauri::AppHandle, state: &AppState) -> NativeBootstrap {
     let cfg = state.config.lock().unwrap().clone();
-    let lan_info = state.lan.lock().unwrap().as_ref().map(|h| h.info());
-    let share_name = PathBuf::from(&cfg.share_dir)
+    let (lan_info, local_preview_token) = {
+        let guard = state.lan.lock().unwrap();
+        match guard.as_ref() {
+            Some(h) => (Some(h.info()), h.state.local_preview_token.clone()),
+            None => (None, String::new()),
+        }
+    };
+    let root_path = PathBuf::from(&cfg.share_dir);
+    let share_name = root_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("Fero")
         .to_string();
+    let public_dir = root_path.join("Public").to_string_lossy().to_string();
+    let received_dir = root_path.join("Received").to_string_lossy().to_string();
     NativeBootstrap {
         device_id: cfg.device_id,
         device_name: cfg.device_name,
@@ -197,6 +212,9 @@ fn build_bootstrap(app: &tauri::AppHandle, state: &AppState) -> NativeBootstrap 
         version: app.package_info().version.to_string(),
         share_dir: cfg.share_dir,
         share_dir_name: share_name,
+        public_dir,
+        received_dir,
+        local_preview_token,
         perms: cfg.perms,
         theme: cfg.theme,
         auto_check_updates: cfg.auto_check_updates,
@@ -247,7 +265,11 @@ fn set_perms(perms: SharePerms, state: State<'_, AppState>) -> Result<(), String
     }
     let lan_state = state.lan.lock().unwrap().as_ref().map(|h| h.state.clone());
     if let Some(ls) = lan_state {
-        ls.config.lock().unwrap().perms = perms;
+        ls.config.lock().unwrap().perms = perms.clone();
+        ls.broadcast_event(
+            "perms-updated",
+            &json!({ "perms": perms, "publicEnabled": perms.browse }),
+        );
     }
     Ok(())
 }
@@ -350,15 +372,184 @@ async fn delete_local(path: String, state: State<'_, AppState>) -> Result<(), St
 }
 
 #[tauri::command]
-async fn open_share_folder(state: State<'_, AppState>) -> Result<(), String> {
-    let dir = state.config.lock().unwrap().share_dir.clone();
+async fn open_share_folder(
+    subfolder: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let root = PathBuf::from(state.config.lock().unwrap().share_dir.clone());
+    let target = match subfolder.as_deref() {
+        Some("Public") => root.join("Public"),
+        Some("Received") => root.join("Received"),
+        _ => root,
+    };
+    let _ = tokio::fs::create_dir_all(&target).await;
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    let _ = std::process::Command::new("explorer").arg(&target).spawn();
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(&dir).spawn();
+    let _ = std::process::Command::new("open").arg(&target).spawn();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-    let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+    #[cfg(target_os = "android")]
+    return Err("Open your phone's Files app at Downloads/Fero.".to_string());
+    #[cfg(not(target_os = "android"))]
     Ok(())
+}
+
+#[tauri::command]
+async fn open_local_file(path: String, state: State<'_, AppState>) -> Result<(), String> {
+    let root = PathBuf::from(state.config.lock().unwrap().share_dir.clone());
+    let (full, _) = safe_join_existing(&root, &path)?;
+    if !full.is_file() {
+        return Err("Not a file.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(&full)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&full)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&full)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = full;
+        Err("Use the built-in preview here, or open Downloads/Fero in your phone's Files app.".to_string())
+    }
+}
+
+#[tauri::command]
+async fn copy_local_file(
+    path: String,
+    dest_folder: String,
+    move_file: bool,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let root = PathBuf::from(state.config.lock().unwrap().share_dir.clone());
+    let (src, _) = safe_join_existing(&root, &path)?;
+    if !src.is_file() {
+        return Err("Only files can be copied or moved.".to_string());
+    }
+    let clean_dest = match dest_folder.as_str() {
+        "Public" | "/Public" => "/Public",
+        "Received" | "/Received" => "/Received",
+        _ => return Err("Destination must be Public or Received.".to_string()),
+    };
+    let (dest_dir, norm_dir) = ensure_subdir(&root, clean_dest).await?;
+    let raw_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let (final_path, final_name) = unique_dest_path(&dest_dir, raw_name);
+    if move_file {
+        if tokio::fs::rename(&src, &final_path).await.is_err() {
+            tokio::fs::copy(&src, &final_path)
+                .await
+                .map_err(|e| format!("Move failed: {e}"))?;
+            let _ = tokio::fs::remove_file(&src).await;
+        }
+    } else {
+        tokio::fs::copy(&src, &final_path)
+            .await
+            .map_err(|e| format!("Copy failed: {e}"))?;
+    }
+    let lan_state = state.lan.lock().unwrap().as_ref().map(|h| h.state.clone());
+    if let Some(ls) = lan_state {
+        ls.notify_files_changed("/");
+    }
+    Ok(format!("{norm_dir}/{final_name}"))
+}
+
+#[tauri::command]
+async fn offer_files_to_guests(
+    paths: Vec<String>,
+    guest_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    if guest_ids.is_empty() {
+        return Ok(0);
+    }
+    let share_dir = PathBuf::from(state.config.lock().unwrap().share_dir.clone());
+    let mut entries = Vec::new();
+    for rel in &paths {
+        let (full, norm) = safe_join_existing(&share_dir, rel)?;
+        if !full.is_file() {
+            continue;
+        }
+        let meta = tokio::fs::metadata(&full)
+            .await
+            .map_err(|e| format!("Cannot read file: {e}"))?;
+        let name = full
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let mime = mime_for_path(&full);
+        entries.push((full, norm, name, meta.len(), mime));
+    }
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let lan_state = state
+        .lan
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|h| h.state.clone())
+        .ok_or_else(|| "LAN server is not running.".to_string())?;
+    let created = lan_state.register_offers(&guest_ids, entries);
+    Ok(created.len())
+}
+
+#[tauri::command]
+fn clear_session_shares(target_id: Option<String>, state: State<'_, AppState>) -> usize {
+    let lan_state = state.lan.lock().unwrap().as_ref().map(|h| h.state.clone());
+    match lan_state {
+        Some(ls) => ls.clear_offers_for(target_id.as_deref()),
+        None => 0,
+    }
+}
+
+#[tauri::command]
+fn get_session_shares(state: State<'_, AppState>) -> Vec<SharedOffer> {
+    let lan_state = state.lan.lock().unwrap().as_ref().map(|h| h.state.clone());
+    match lan_state {
+        Some(ls) => ls.list_offers(),
+        None => Vec::new(),
+    }
+}
+
+#[tauri::command]
+async fn ping_peer(peer_url: String) -> Result<u64, String> {
+    let t0 = Instant::now();
+    http_get_json(&peer_url, "/api/ping", 3000).await?;
+    Ok(t0.elapsed().as_millis() as u64)
+}
+
+#[tauri::command]
+fn set_lan_paused(paused: bool, state: State<'_, AppState>) -> Result<LanInfo, String> {
+    let guard = state.lan.lock().unwrap();
+    let handle = guard
+        .as_ref()
+        .ok_or_else(|| "LAN server is not running.".to_string())?;
+    handle.state.set_paused(paused);
+    Ok(handle.info())
 }
 
 #[tauri::command]
@@ -439,20 +630,22 @@ async fn pull_peer_files(
         let cfg = state.config.lock().unwrap();
         (PathBuf::from(&cfg.share_dir), cfg.device_name.clone())
     };
+    let received_dir = share_dir.join("Received");
+    let _ = tokio::fs::create_dir_all(&received_dir).await;
     let mut queued = 0usize;
     for rel in paths {
         let a = app.clone();
         let u = peer_url.clone();
         let pn = peer_name.clone();
         let mn = my_name.clone();
-        let sd = share_dir.clone();
+        let sd = received_dir.clone();
         let ld = local_dir.clone();
         tokio::spawn(async move {
             if pull_file_from_peer(a.clone(), u, pn, mn, rel, sd, ld)
                 .await
                 .is_ok()
             {
-                let _ = a.emit("fero://files-changed", json!({ "path": "/" }));
+                let _ = a.emit("fero://files-changed", json!({ "path": "/Received" }));
             }
         });
         queued += 1;
@@ -542,6 +735,13 @@ pub fn run() {
             rename_local,
             delete_local,
             open_share_folder,
+            open_local_file,
+            copy_local_file,
+            offer_files_to_guests,
+            clear_session_shares,
+            get_session_shares,
+            ping_peer,
+            set_lan_paused,
             list_peer_files,
             mkdir_peer,
             rename_peer,

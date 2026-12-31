@@ -305,17 +305,20 @@ pub fn friendly_os() -> &'static str {
     return "Device";
 }
 
-/// Seeds a tiny welcome file only when the shared folder is freshly created and empty.
+/// Ensures private Received/ and optional Public/ folders exist, seeding a tiny welcome note in Public/ if empty.
 pub async fn ensure_seeded(root: &Path) {
-    let _ = tokio::fs::create_dir_all(root).await;
-    let mut rd = match tokio::fs::read_dir(root).await {
+    let public_dir = root.join("Public");
+    let received_dir = root.join("Received");
+    let _ = tokio::fs::create_dir_all(&public_dir).await;
+    let _ = tokio::fs::create_dir_all(&received_dir).await;
+    let mut rd = match tokio::fs::read_dir(&public_dir).await {
         Ok(r) => r,
         Err(_) => return,
     };
     if rd.next_entry().await.ok().flatten().is_some() {
         return;
     }
-    let welcome = root.join("Welcome to Fero.txt");
-    let text = "Files received from nearby phones and computers are saved right here.\n\nShare this folder freely over local Wi-Fi — no internet, no cloud, no account.\n";
+    let welcome = public_dir.join("Welcome to Fero Public.txt");
+    let text = "Files inside Public/ can be browsed when you turn on Public folder sharing.\n\nFiles you receive are saved privately inside Received/ and are never shown to new connections.\n";
     let _ = tokio::fs::write(welcome, text).await;
 }

@@ -9,7 +9,7 @@ on:
       release_tag:
         description: 'Release tag to publish assets to (e.g. v2.0.0)'
         required: false
-        default: 'v2.2.0'
+        default: 'v2.3.0'
       android_only:
         description: 'Build & upload Android APK only'
         type: boolean
@@ -76,7 +76,7 @@ jobs:
         with:
           tagName: ${{ inputs.release_tag || github.ref_name }}
           releaseName: 'Fero ${{ inputs.release_tag || github.ref_name }}'
-          releaseBody: 'Fero v2.0.1 — Fixes "Not Found" when opening the browser guest link by embedding the guest UI directly inside the native binary on Android, Windows, macOS, and Linux.'
+          releaseBody: 'Fero v2.3.0 — Browser guests appear on host with targeted push sending, session-only short-code WebRTC internet sharing, private Received/ + optional Public/ + per-session file privacy, click-to-preview files, rich Connection details, Groups, and idle auto-pause.'
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
