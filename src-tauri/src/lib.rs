@@ -480,6 +480,7 @@ async fn copy_local_file(
 async fn offer_files_to_guests(
     paths: Vec<String>,
     guest_ids: Vec<String>,
+    scope_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
     if guest_ids.is_empty() {
@@ -513,7 +514,7 @@ async fn offer_files_to_guests(
         .as_ref()
         .map(|h| h.state.clone())
         .ok_or_else(|| "LAN server is not running.".to_string())?;
-    let created = lan_state.register_offers(&guest_ids, entries);
+    let created = lan_state.register_offers(&guest_ids, scope_id.as_deref(), entries);
     Ok(created.len())
 }
 
@@ -522,6 +523,15 @@ fn clear_session_shares(target_id: Option<String>, state: State<'_, AppState>) -
     let lan_state = state.lan.lock().unwrap().as_ref().map(|h| h.state.clone());
     match lan_state {
         Some(ls) => ls.clear_offers_for(target_id.as_deref()),
+        None => 0,
+    }
+}
+
+#[tauri::command]
+fn clear_scope_shares(scope_id: String, state: State<'_, AppState>) -> usize {
+    let lan_state = state.lan.lock().unwrap().as_ref().map(|h| h.state.clone());
+    match lan_state {
+        Some(ls) => ls.clear_offers_for_scope(&scope_id),
         None => 0,
     }
 }
@@ -739,6 +749,7 @@ pub fn run() {
             copy_local_file,
             offer_files_to_guests,
             clear_session_shares,
+            clear_scope_shares,
             get_session_shares,
             ping_peer,
             set_lan_paused,

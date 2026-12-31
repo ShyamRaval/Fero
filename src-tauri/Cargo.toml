@@ -1,6 +1,6 @@
 [package]
 name = "fero"
-version = "2.3.0"
+version = "2.4.0"
 description = "Simple native LAN file sharing — Xender-style direct Wi-Fi transfers"
 authors = ["Shyam Raval"]
 edition = "2021"

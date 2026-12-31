@@ -108,6 +108,8 @@ pub struct SharedOffer {
     pub token: String,
     #[serde(rename = "targetId")]
     pub target_id: String,
+    #[serde(rename = "scopeId")]
+    pub scope_id: String,
     #[serde(skip_serializing)]
     pub file_path: PathBuf,
     #[serde(rename = "relPath")]
@@ -196,6 +198,7 @@ impl HubState {
     pub fn register_offers(
         &self,
         target_ids: &[String],
+        scope_id: Option<&str>,
         entries: Vec<(PathBuf, String, String, u64, String)>,
     ) -> Vec<SharedOffer> {
         let mut created = Vec::new();
@@ -205,6 +208,9 @@ impl HubState {
         {
             let mut map = self.offers.lock().unwrap();
             for tid in target_ids {
+                let scoped = scope_id
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("pair:{tid}"));
                 for (full, rel_path, name, size, mime) in &entries {
                     let tok = format!(
                         "{}-{:x}",
@@ -217,6 +223,7 @@ impl HubState {
                     let offer = SharedOffer {
                         token: tok.clone(),
                         target_id: tid.clone(),
+                        scope_id: scoped.clone(),
                         file_path: full.clone(),
                         rel_path: rel_path.clone(),
                         name: name.clone(),
@@ -226,6 +233,7 @@ impl HubState {
                     };
                     let payload = json!({
                         "token": offer.token,
+                        "scopeId": offer.scope_id,
                         "name": offer.name,
                         "size": offer.size,
                         "mime": offer.mime,
@@ -238,6 +246,7 @@ impl HubState {
                     created.push(SharedOffer {
                         token: String::new(),
                         target_id: tid.clone(),
+                        scope_id: scoped.clone(),
                         file_path: PathBuf::new(),
                         rel_path: rel_path.clone(),
                         name: name.clone(),
@@ -281,6 +290,29 @@ impl HubState {
                 self.send_event_to(tid, "offers-cleared", &json!({ "targetId": tid }));
             } else {
                 self.broadcast_event("offers-cleared", &json!({ "all": true }));
+            }
+            self.emit_offers_updated();
+        }
+        removed
+    }
+
+    pub fn clear_offers_for_scope(&self, scope_id: &str) -> usize {
+        let removed: usize;
+        let targets: Vec<String>;
+        {
+            let mut map = self.offers.lock().unwrap();
+            let before = map.len();
+            targets = map
+                .values()
+                .filter(|v| v.scope_id == scope_id)
+                .map(|v| v.target_id.clone())
+                .collect();
+            map.retain(|_, v| v.scope_id != scope_id);
+            removed = before - map.len();
+        }
+        if removed > 0 {
+            for tid in targets {
+                self.send_event_to(&tid, "offers-cleared", &json!({ "scopeId": scope_id }));
             }
             self.emit_offers_updated();
         }
@@ -877,6 +909,74 @@ async fn handle_connection(
             }
             let is_dl = req.path == "/api/local-download";
             return stream_disk_file(&mut stream, &state, full, is_dl, "Local".to_string(), false).await;
+        }
+        ("POST", "/api/local-save") => {
+            if !peer_addr.ip().is_loopback() {
+                return write_json(&mut stream, "403 Forbidden", &json!({ "error": "Local save is restricted to this device." })).await;
+            }
+            let tok = req.query.get("token").map(|s| s.as_str()).unwrap_or("");
+            if tok.is_empty() || tok != state.local_preview_token {
+                return write_json(&mut stream, "403 Forbidden", &json!({ "error": "Invalid token." })).await;
+            }
+            let raw_name = req.query.get("name").map(|s| s.as_str()).unwrap_or("file");
+            let content_len = req
+                .headers
+                .get("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let cfg = snapshot_config(&state);
+            let received_root = cfg.share_dir.join("Received");
+            let _ = tokio::fs::create_dir_all(&received_root).await;
+            let (final_path, final_name) = unique_dest_path(&received_root, raw_name);
+            let tmp_path = received_root.join(format!(".fero-rtc-{}", now_millis()));
+            let mut file = match tokio::fs::File::create(&tmp_path).await {
+                Ok(f) => f,
+                Err(e) => return write_json(&mut stream, "500 Internal Server Error", &json!({ "error": format!("Create failed: {e}") })).await,
+            };
+            let mut received: u64 = 0;
+            let init_take = if content_len > 0 {
+                (req.initial_body.len() as u64).min(content_len) as usize
+            } else {
+                req.initial_body.len()
+            };
+            if init_take > 0 {
+                if file.write_all(&req.initial_body[..init_take]).await.is_err() {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return write_json(&mut stream, "500 Internal Server Error", &json!({ "error": "Write failed" })).await;
+                }
+                received += init_take as u64;
+            }
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+            while received < content_len {
+                let want = ((content_len - received) as usize).min(buf.len());
+                match stream.read(&mut buf[..want]).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if file.write_all(&buf[..n]).await.is_err() {
+                            let _ = tokio::fs::remove_file(&tmp_path).await;
+                            return write_json(&mut stream, "500 Internal Server Error", &json!({ "error": "Write failed" })).await;
+                        }
+                        received += n as u64;
+                    }
+                    Err(_) => {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        return Ok(());
+                    }
+                }
+            }
+            let _ = file.flush().await;
+            drop(file);
+            if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return write_json(&mut stream, "500 Internal Server Error", &json!({ "error": format!("Save failed: {e}") })).await;
+            }
+            state.notify_files_changed("/Received");
+            return write_json(
+                &mut stream,
+                "200 OK",
+                &json!({ "ok": true, "name": final_name, "path": format!("/Received/{final_name}"), "size": received }),
+            )
+            .await;
         }
         ("GET", "/api/offer-download") | ("GET", "/api/offer-preview") => {
             if state.is_paused() {

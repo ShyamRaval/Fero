@@ -179,7 +179,8 @@ export class WebRtcSession {
     this._rxChunks = [];
     this._rxBytes = 0;
     this._rxStart = 0;
-    this._peerMeta = { name: 'Remote Peer', os: 'Device' };
+    this._peerMeta = { name: 'Remote Peer', os: 'Device', client: 'Web' };
+    this.scopeId = '';
 
     this.pc.onconnectionstatechange = () => {
       this.state = this.pc.connectionState;
@@ -213,7 +214,7 @@ export class WebRtcSession {
       let msg;
       try { msg = JSON.parse(data); } catch { return; }
       if (msg.t === 'hello') {
-        this._peerMeta = { name: msg.name || 'Remote Peer', os: msg.os || 'Device' };
+        this._peerMeta = { name: msg.name || 'Remote Peer', os: msg.os || 'Device', client: msg.client || 'Web' };
         this.onState(this.state, this);
       } else if (msg.t === 'ping') {
         this.dc?.send(JSON.stringify({ t: 'pong', ts: msg.ts }));
@@ -259,31 +260,45 @@ export class WebRtcSession {
     }
   }
 
-  async createOfferCode() {
+  async createOfferRaw() {
     const ch = this.pc.createDataChannel('fero', { ordered: true });
     this._attachChannel(ch);
     const offer = await this.pc.createOffer();
     await this.pc.setLocalDescription(offer);
     await waitForIceComplete(this.pc);
-    return encodeSignal(this.pc.localDescription.sdp, 'offer', { name: this.name, os: this.os });
+    return this.pc.localDescription.sdp;
+  }
+
+  async acceptOfferAndCreateAnswerRaw(sdp) {
+    await this.pc.setRemoteDescription({ type: 'offer', sdp });
+    const answer = await this.pc.createAnswer();
+    await this.pc.setLocalDescription(answer);
+    await waitForIceComplete(this.pc);
+    return this.pc.localDescription.sdp;
+  }
+
+  async acceptAnswerRaw(sdp) {
+    await this.pc.setRemoteDescription({ type: 'answer', sdp });
+  }
+
+  async createOfferCode() {
+    const sdp = await this.createOfferRaw();
+    return encodeSignal(sdp, 'offer', { name: this.name, os: this.os });
   }
 
   async acceptOfferAndCreateAnswer(offerCode) {
     const parsed = await decodeSignal(offerCode);
     if (parsed.type !== 'offer') throw new Error('Expected an offer code starting with F1.');
     this._peerMeta = parsed.meta;
-    await this.pc.setRemoteDescription({ type: 'offer', sdp: parsed.sdp });
-    const answer = await this.pc.createAnswer();
-    await this.pc.setLocalDescription(answer);
-    await waitForIceComplete(this.pc);
-    return encodeSignal(this.pc.localDescription.sdp, 'answer', { name: this.name, os: this.os });
+    const sdp = await this.acceptOfferAndCreateAnswerRaw(parsed.sdp);
+    return encodeSignal(sdp, 'answer', { name: this.name, os: this.os });
   }
 
   async acceptAnswer(answerCode) {
     const parsed = await decodeSignal(answerCode);
     if (parsed.type !== 'answer') throw new Error('Expected an answer code starting with A1.');
     this._peerMeta = parsed.meta;
-    await this.pc.setRemoteDescription({ type: 'answer', sdp: parsed.sdp });
+    await this.acceptAnswerRaw(parsed.sdp);
   }
 
   ping() {
@@ -293,14 +308,16 @@ export class WebRtcSession {
     }
   }
 
-  async sendFile(file) {
+  async sendFile(file, scopeId = '') {
     if (!this.dc || this.dc.readyState !== 'open') {
       throw new Error('Internet peer is not connected yet.');
     }
     const id = `rtc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const started = Date.now();
     this.dc.send(JSON.stringify({
-      t: 'file-start', id, name: file.name, size: file.size, mime: file.type || 'application/octet-stream',
+      t: 'file-start', id, name: file.name, size: file.size,
+      mime: file.type || 'application/octet-stream',
+      scopeId: scopeId || this.scopeId || '',
     }));
     this.onProgress({
       id, dir: 'up', peerName: this._peerMeta.name,
